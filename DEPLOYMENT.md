@@ -15,8 +15,8 @@ unattended operation.
 
 ## Prerequisites
 
-- The agent's host must reach the FreeSDN control plane on TCP 8000
-  (or whatever port your `server_url` uses).
+- The agent's host must reach the HTTPS URL of the FreeSDN control plane.
+  Use its trusted certificate authority; plain HTTP is for local development.
 - Raw-socket scans (LLDP, CDP, some ARP variants) need root on Linux
   or Administrator on Windows. Plain ping + TCP-connect scans work
   unprivileged.
@@ -30,7 +30,7 @@ From the host that will run the daemon:
 
 ```bash
 freesdn-agent register \
-    --server http://controlplane.example.com:8000 \
+    --server https://controlplane.example.com \
     --site-id <site-uuid>
 ```
 
@@ -95,17 +95,63 @@ You can verify via the web UI:
 
 ### Linux (systemd)
 
+The service account needs its own running, unlocked Secret Service provider
+(such as GNOME Keyring) and D-Bus session. The package does not create or unlock
+that credential store. Provision it under `freesdn-agent` before registration,
+and arrange for it to be available again after boot. A desktop user's unlocked
+keyring does not grant the separate service account access.
+
+Pass the provider's actual `DBUS_SESSION_BUS_ADDRESS` both to the registration
+command and to the service. For example, a provider configured to listen at
+`/opt/freesdn-agent/run/bus` uses
+`DBUS_SESSION_BUS_ADDRESS=unix:path=/opt/freesdn-agent/run/bus`. This is an example
+socket location, not a socket the package creates. A socket in another process's
+private `/tmp` is hidden by the unit's `PrivateTmp=true`.
+
+Create a service override with `sudo systemctl edit freesdn-agent`:
+
+```ini
+[Service]
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/opt/freesdn-agent/run/bus
+```
+
+Use the address of your provisioned provider. Keep its encrypted keyring and
+unlock material outside Git and outside the JSON agent configuration. If your
+CA is private, configure `SSL_CERT_FILE` for registration and the service too.
+
 ```bash
-# The .deb ships the systemd unit; enable and start it:
+# After successful registration, keyring verification and UI approval:
 sudo systemctl daemon-reload
 sudo systemctl enable --now freesdn-agent.service
 sudo systemctl status freesdn-agent.service
 journalctl -u freesdn-agent.service -f
 ```
 
-The unit file lives at `/etc/systemd/system/freesdn-agent.service` and
-runs the daemon under `root` with `CAP_NET_RAW`. Edit the unit to
-drop those caps if you only need ICMP/TCP scans.
+The unit file lives at `/etc/systemd/system/freesdn-agent.service`. The
+packaged `.deb` runs the daemon as the dedicated `freesdn-agent` service
+account (not `root`) with `CAP_NET_RAW`. Edit the unit to drop that capability
+if you only need ICMP/TCP scans.
+
+Because that account is created without a home directory, the unit pins
+`XDG_CONFIG_HOME=/opt/freesdn-agent/config` so the daemon and the `register`
+command agree on where the registration lives. **Register as the service
+account, not as root** — `sudo freesdn-agent register` writes to
+`/root/.config`, which `ProtectHome=true` then hides from the daemon, and it
+will report "Agent not registered":
+
+```bash
+sudo -u freesdn-agent env XDG_CONFIG_HOME=/opt/freesdn-agent/config \
+  DBUS_SESSION_BUS_ADDRESS=unix:path=/opt/freesdn-agent/run/bus \
+  /opt/freesdn-agent/bin/freesdn-agent register \
+    --server https://your-freesdn.com --site-id <site-uuid>
+```
+
+Run `status` with the same user and environment and require `Stored in keyring`
+before starting the service. A registration warning about unavailable key
+storage means the daemon cannot authenticate yet; resolve the credential-store
+configuration first. The unit supplies `CAP_NET_RAW` as an ambient capability.
+Do not apply `setcap` directly to the frozen one-file executable: that prevents
+its child process from validating its parent through `/proc` on Linux.
 
 ### Windows (NSSM)
 

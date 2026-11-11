@@ -29,7 +29,7 @@ from enum import Enum
 
 import pytest
 
-from freesdn_agent.utils.export import EXPORT_COLUMNS, export_row, write_csv
+from freesdn_agent.utils.export import EXPORT_COLUMNS, csv_safe, export_row, write_csv
 
 
 class _DeviceType(str, Enum):
@@ -147,6 +147,79 @@ def test_the_rows_round_trip_through_the_csv_module():
     assert len(read_back) == 2
     assert read_back[0]["ip_address"] == "192.168.1.10"
     assert read_back[1]["hostname"] == "cam,02", "the comma was not quoted"
+
+
+# ── formula injection ───────────────────────────────────────────
+#
+# Every value in this file comes off an UNAUTHENTICATED device on the scanned
+# LAN -- hostname from DNS/NetBIOS/mDNS/SNMP sysName, vendor/model/serial from
+# SNMP, SSDP description XML, SADP and HTTP banners. The backend has had
+# ``csv_safe`` for exactly this class since; the agent shipped its
+# export with no guard and no test for one.
+
+
+@pytest.mark.parametrize("lead", ["=", "+", "-", "@", "\t", "\r"])
+def test_a_cell_that_starts_a_formula_is_forced_to_text(lead):
+    assert csv_safe(lead + "1+1") == "'" + lead + "1+1"
+
+
+def test_ordinary_text_is_left_alone():
+    """A guard that quotes everything makes the export unreadable."""
+    for value in ("cam-01", "192.168.1.10", "Hikvision DS-2CD", "", "12.5"):
+        assert csv_safe(value) == value
+
+
+def test_a_formula_inside_a_cell_is_not_a_formula():
+    """Excel only evaluates a cell whose FIRST character starts one."""
+    assert csv_safe("cam=01") == "cam=01"
+
+
+def test_a_hostile_hostname_cannot_reach_the_sheet_as_a_formula():
+    """
+    The delivery path: a device sets its hostname (or SSDP friendlyName) to a
+    DDE payload, the operator opens the export, and the spreadsheet offers to
+    execute it. The operator is by construction running an elevated
+    network-management tool.
+    """
+    payload = "=cmd|'/c calc.exe'!A1"
+
+    row = _row(_Result(hostname=payload))
+
+    assert row["hostname"].startswith("'"), "the payload went in as a live formula"
+    assert row["hostname"] == "'" + payload
+
+
+def test_every_attacker_supplied_column_is_guarded():
+    """
+    Not just hostname. vendor/model/manufacturer/serial/firmware all come from
+    the same untrusted device responses, and guarding one column while leaving
+    five open is not a guard.
+    """
+    payload = "@SUM(1+1)*cmd|'/c calc'!A0"
+    hostile = dict.fromkeys(
+        ("hostname", "vendor", "model", "manufacturer", "serial_number", "firmware_version"),
+        payload,
+    )
+
+    row = _row(_Result(**hostile))
+
+    unguarded = [c for c in hostile if not row[c].startswith("'")]
+    assert not unguarded, f"still writes live formulas into {unguarded}"
+
+
+def test_the_guard_survives_the_csv_round_trip():
+    """
+    The end-to-end property: the apostrophe must be IN the field, not eaten by
+    quoting, or the file that reaches the operator is still armed.
+    """
+    payload = "=1+1"
+    buf = io.StringIO()
+    write_csv(buf, [_Result(hostname=payload)])
+
+    buf.seek(0)
+    read_back = list(csv.DictReader(buf))
+
+    assert read_back[0]["hostname"] == "'=1+1"
 
 
 @pytest.mark.skipif(not _has_qt(), reason="Qt is not usable here (no PySide6, or no system Qt libraries)")

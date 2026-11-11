@@ -5,7 +5,9 @@ Spins up a real ``websockets`` server on localhost and asserts that the
 client honours the documented wire protocol:
 
   1. Connect → send `{"agent_key", "site_id"}` JSON for auth
-  2. Receive `{"type": "auth_error"}` → stop reconnecting, close cleanly
+  2. Receive `{"type": "auth_error"}` → stop reconnecting ONLY when the
+     reason is fatal (bad key, wrong site); "not approved" / "disabled"
+     keep retrying on the backoff, since an admin clears those in the UI
   3. Receive `{"type": "auth_ok"}` (or anything non-error) → connected
   4. Drain stale queued messages on (re)connect
   5. `send_report()` produces a `{type, payload, timestamp}` envelope
@@ -30,6 +32,7 @@ import pytest
 import websockets
 
 from freesdn_agent.api.ws_client import AgentWSClient
+from freesdn_agent.core.exceptions import AgentRejected
 
 # ---------------------------------------------------------------------------
 # Test infrastructure
@@ -144,6 +147,32 @@ def fake_keyring():
 # ---------------------------------------------------------------------------
 
 
+async def test_cancellation_drains_sender_and_receiver(fake_keyring):
+    async with _FakeServer() as server:
+        client = _mk_client(server.port)
+        runner = asyncio.create_task(client.run())
+        children = set()
+        try:
+            async with asyncio.timeout(3):
+                while len(children) != 2:
+                    children = {
+                        task for task in asyncio.all_tasks()
+                        if task.get_coro().__qualname__ in {
+                            "AgentWSClient._sender_loop", "AgentWSClient._receiver_loop"
+                        }
+                    }
+                    await asyncio.sleep(0.01)
+            runner.cancel()
+            await asyncio.wait_for(runner, timeout=3)
+            assert all(task.done() for task in children), "WebSocket child survived client shutdown"
+        finally:
+            await client.close()
+            runner.cancel()
+            for task in children:
+                task.cancel()
+            await asyncio.gather(runner, *children, return_exceptions=True)
+
+
 class TestAuthHandshake:
     @pytest.mark.asyncio
     async def test_sends_agent_key_and_site_id_on_connect(self, fake_keyring) -> None:
@@ -165,18 +194,79 @@ class TestAuthHandshake:
                 await _settle(run_task)
 
     @pytest.mark.asyncio
-    async def test_auth_error_stops_reconnect(self, fake_keyring) -> None:
-        """After an auth_error response, the client must not loop and
-        retry — otherwise a wrong key floods the server forever."""
+    async def test_a_fatal_auth_error_stops_reconnecting_and_raises(
+        self, fake_keyring
+    ) -> None:
+        """A wrong key must not loop -- and must not return QUIETLY either.
+
+        This test used to script the message "bad key", which the backend never
+        sends, and assert only that run() returned. Returning is precisely the
+        failure: ``AgentDaemon.start()`` gathers this alongside four other
+        loops, so a quiet return left the process alive with a dead socket.
+        The message here is the backend's own
+        (app/api/v1/endpoints/agents.py).
+        """
         async with _FakeServer() as server:
-            server.auth_response = {"type": "auth_error", "message": "bad key"}
+            server.auth_response = {"type": "auth_error", "message": "Invalid credentials"}
             client = _mk_client(server.port)
 
             run_task = asyncio.create_task(client.run())
-            # The run loop should finish on its own when auth_error sets _running=False.
-            await asyncio.wait_for(run_task, timeout=3.0)
+            with pytest.raises(AgentRejected):
+                await asyncio.wait_for(run_task, timeout=3.0)
+
             assert server.connections == 1, "should not have reconnected"
             assert client.connected is False
+
+    @pytest.mark.asyncio
+    async def test_an_unapproved_agent_keeps_retrying(self, fake_keyring) -> None:
+        """
+        The one that stranded real installs. The .deb postinst says: register,
+        approve in the UI, then ``systemctl enable --now``. An operator who
+        enables the service first gets {"type":"auth_error","message":"Agent is
+        not approved"} -- and the client used to clear ``_running`` on ANY
+        auth_error, so it never retried for the life of the process. Approving
+        the agent changed nothing; only a manual restart recovered it, and
+        nothing told the operator that.
+        """
+        async with _FakeServer() as server:
+            server.auth_response = {
+                "type": "auth_error",
+                "message": "Agent is not approved",
+            }
+            client = _mk_client(server.port)
+
+            run_task = asyncio.create_task(client.run())
+            try:
+                await _wait_for(lambda: server.connections >= 2, timeout=6.0)
+            finally:
+                await client.close()
+                await _settle(run_task)
+
+            assert server.connections >= 2, "gave up after one attempt"
+
+    @pytest.mark.asyncio
+    async def test_approval_mid_backoff_connects_without_a_restart(
+        self, fake_keyring
+    ) -> None:
+        """The recovery the retry exists for: an admin approves, and the agent
+        connects on its own."""
+        async with _FakeServer() as server:
+            server.auth_response = {
+                "type": "auth_error",
+                "message": "Agent is not approved",
+            }
+            client = _mk_client(server.port)
+
+            run_task = asyncio.create_task(client.run())
+            try:
+                await _wait_for(lambda: server.connections >= 1, timeout=3.0)
+                # The admin clicks Approve.
+                server.auth_response = {"type": "auth_success", "message": "welcome"}
+
+                await _wait_for(lambda: client.connected, timeout=6.0)
+            finally:
+                await client.close()
+                await _settle(run_task)
 
 
 class TestPingPong:

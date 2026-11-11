@@ -38,6 +38,8 @@ blocking for ever.
 
 from __future__ import annotations
 
+import sys
+
 import httpx
 import pytest
 
@@ -229,3 +231,158 @@ def test_every_authenticated_command_goes_through_it(command: str):
 
     src = inspect.getsource(getattr(cli, command))
     assert "_login" in src
+
+
+# ── register carries the site the backend requires ──────────────
+#
+# ``--site-id`` was optional in argparse and added to the payload only
+# ``if args.site_id``. ``AgentRegisterRequest`` declares ``site_id: UUID`` with
+# no default, so that branch could never be accepted by any backend version --
+# and the .deb/.pkg postinst printed, as step 1 of a fresh install,
+# ``freesdn-agent register --server https://your-freesdn.com`` with no
+# ``--site-id`` at all. The very first command an operator ran returned
+# 422 with a raw Pydantic error body.
+
+
+def test_register_without_a_site_id_is_a_usage_error_not_a_422():
+    """argparse should refuse it locally rather than let the server do it."""
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["register", "--server", "https://freesdn.example.com"])
+
+    assert exc.value.code == 2  # argparse usage error
+
+
+def test_the_registration_payload_always_carries_the_site_id(monkeypatch):
+    """
+    The behaviour, not the argparse declaration: the payload builder had its
+    own ``if args.site_id`` guard and that is what actually shipped the empty
+    request.
+    """
+    sent: dict = {}
+
+    class _Resp:
+        status_code = 201
+
+        @staticmethod
+        def json():
+            return {
+                "agent_id": "ag-1",
+                "agent_key": "k",
+                "websocket_url": "wss://x/api/v1/agents/ws/ag-1",
+                "release_key_sha256": "",
+            }
+
+    class _Client:
+        def post(self, url, json=None, headers=None):
+            sent.update(json or {})
+            return _Resp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "_login", lambda server: (_Client(), {}))
+    monkeypatch.setattr(cli, "get_config", lambda: _StubConfig())
+    monkeypatch.setitem(sys.modules, "keyring", _StubKeyring())
+
+    rc = cli.main(
+        [
+            "register",
+            "--server",
+            "https://freesdn.example.com",
+            "--site-id",
+            "11111111-2222-3333-4444-555555555555",
+        ]
+    )
+
+    assert rc == 0
+    assert sent.get("site_id") == "11111111-2222-3333-4444-555555555555"
+
+
+def test_a_422_is_reported_as_the_field_that_was_rejected():
+    """
+    ``{"detail":[{"type":"missing","loc":["body","site_id"],...}]}`` is not an
+    error message. Nothing client-side translated it, so the operator got the
+    JSON blob.
+    """
+
+    class _Resp:
+        text = '{"detail":[{"type":"missing","loc":["body","site_id"],"msg":"Field required"}]}'
+
+        @staticmethod
+        def json():
+            return {
+                "detail": [
+                    {"type": "missing", "loc": ["body", "site_id"], "msg": "Field required"}
+                ]
+            }
+
+    described = cli._describe_422(_Resp())
+
+    assert "site_id" in described
+    assert "Field required" in described
+    assert "loc" not in described, "still printing the raw error body"
+
+
+def test_a_server_side_422_reaches_the_operator_as_a_readable_line(monkeypatch, capsys):
+    """The wiring, not just the helper: register printed ``resp.text`` raw."""
+
+    class _Resp:
+        status_code = 422
+        text = '{"detail":[{"type":"missing","loc":["body","site_id"],"msg":"Field required"}]}'
+
+        @staticmethod
+        def json():
+            return {
+                "detail": [
+                    {"type": "missing", "loc": ["body", "site_id"], "msg": "Field required"}
+                ]
+            }
+
+    class _Client:
+        def post(self, url, json=None, headers=None):
+            return _Resp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "_login", lambda server: (_Client(), {}))
+
+    rc = cli.main(
+        [
+            "register",
+            "--server",
+            "https://freesdn.example.com",
+            "--site-id",
+            "11111111-2222-3333-4444-555555555555",
+        ]
+    )
+
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "site_id: Field required" in err
+    assert '"loc"' not in err, "still dumping the raw Pydantic body"
+
+
+class _StubKeyring:
+    @staticmethod
+    def set_password(*_a, **_kw):
+        return None
+
+    @staticmethod
+    def get_password(*_a, **_kw):
+        return None
+
+
+class _StubDaemonCfg:
+    agent_id = ""
+    server_url = ""
+    websocket_url = ""
+    site_id = ""
+
+
+class _StubConfig:
+    def __init__(self):
+        self.daemon = _StubDaemonCfg()
+
+    def save(self):
+        return None

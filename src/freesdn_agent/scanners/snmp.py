@@ -5,15 +5,21 @@ Uses SNMP to discover and identify network devices.
 """
 
 import logging
+import secrets
 import socket
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 
 from freesdn_agent.scanners.base import BaseScanner, DeviceType, ScanProgress, ScanResult
 
 logger = logging.getLogger(__name__)
+
+# Set once, the first time pysnmp turns out to be missing, so a scan of a /24
+# does not emit the same error 254 times.
+_warned_no_pysnmp = False
 
 
 # Common SNMP OIDs
@@ -355,8 +361,8 @@ class SNMPScanner(BaseScanner):
         """
         Get a single OID value via SNMP.
 
-        This is a simplified SNMP GET implementation using raw sockets.
-        For production use, consider using pysnmp library.
+        Builds the GET by hand (see ``_build_snmp_get``) and decodes the
+        response with pyasn1/pysnmp -- the same decoder the trap listener uses.
 
         Args:
             ip: Target IP
@@ -367,22 +373,31 @@ class SNMPScanner(BaseScanner):
         Returns:
             OID value as string, or None
         """
+        # A fresh 31-bit request-id per query, not the constant 0x00000001 this
+        # used to send. It is what lets ``_parse_snmp_response`` prove the
+        # datagram it just read answers THIS request, and a constant makes an
+        # off-path forgery free -- there is nothing left to guess.
+        request_id = secrets.randbelow(0x7FFFFFFF) + 1
+
         try:
-            # Build SNMP GET request packet
-            packet = self._build_snmp_get(community, oid, version)
+            packet = self._build_snmp_get(community, oid, version, request_id)
 
-            # Send via UDP
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.settimeout(self.timeout)
-            sock.sendto(packet, (ip, self.SNMP_PORT))
+            # ``with``, because the old code closed the socket only on the
+            # success path: every timed-out host -- the common case on a /24 --
+            # leaked its socket for the rest of the scan.
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(self.timeout)
+                sock.sendto(packet, (ip, self.SNMP_PORT))
+                response, addr = sock.recvfrom(65535)
 
-            # Receive response
-            response, _ = sock.recvfrom(65535)
-            sock.close()
+            # UDP is connectionless, so anything that reaches this ephemeral
+            # port arrives here -- including a datagram from a host we never
+            # asked. Only the host we queried may answer for it.
+            if addr[0] != ip:
+                logger.debug("Discarding SNMP response from %s (queried %s)", addr[0], ip)
+                return None
 
-            # Parse response
-            value = self._parse_snmp_response(response)
-            return value
+            return self._parse_snmp_response(response, oid, request_id)
 
         except TimeoutError:
             return None
@@ -390,7 +405,9 @@ class SNMPScanner(BaseScanner):
             logger.debug(f"SNMP GET error for {ip} OID {oid}: {e}")
             return None
 
-    def _build_snmp_get(self, community: str, oid: str, version: str) -> bytes:
+    def _build_snmp_get(
+        self, community: str, oid: str, version: str, request_id: int = 1
+    ) -> bytes:
         """
         Build a simple SNMP GET request packet.
 
@@ -398,6 +415,7 @@ class SNMPScanner(BaseScanner):
             community: Community string
             oid: OID to query
             version: "1" or "2c"
+            request_id: 31-bit correlation id echoed by the responder
 
         Returns:
             SNMP packet bytes
@@ -425,14 +443,15 @@ class SNMPScanner(BaseScanner):
         varbind_list = bytes([0x30, len(varbind)]) + varbind
         varbind_seq = bytes([0x30, len(varbind_list)]) + varbind_list
 
-        # Request ID
-        request_id = bytes([0x02, 0x04, 0x00, 0x00, 0x00, 0x01])
+        # Request ID. Four bytes, big-endian; masked to 31 bits because a BER
+        # INTEGER is SIGNED and a set high bit would encode a negative id.
+        request_id_field = bytes([0x02, 0x04]) + (request_id & 0x7FFFFFFF).to_bytes(4, "big")
 
         # Error status and index
         error = bytes([0x02, 0x01, 0x00, 0x02, 0x01, 0x00])
 
         # PDU (GET request = 0xA0)
-        pdu_content = request_id + error + varbind_seq
+        pdu_content = request_id_field + error + varbind_seq
         pdu = bytes([0xA0, len(pdu_content)]) + pdu_content
 
         # Community
@@ -449,83 +468,104 @@ class SNMPScanner(BaseScanner):
 
         return message
 
-    def _parse_snmp_response(self, data: bytes) -> str | None:
+    def _parse_snmp_response(self, data: bytes, oid: str, request_id: int) -> str | None:
         """
-        Parse SNMP response and extract value.
+        Decode a GET-RESPONSE and return the value of the OID we asked for.
+
+        This used to hand-walk the datagram from byte 0 looking for the first
+        BER tag it recognised. In every SNMP message the community OCTET STRING
+        precedes the PDU, so the OCTET STRING branch fired on the COMMUNITY and
+        returned it -- for every OID, on every host. Devices were inventoried
+        with hostname/model/serial all equal to "public" (or, worse, to the
+        operator's real community string, which then rode into the CSV export),
+        sys_descr never matched a single entry in SNMP_SIGNATURES, and
+        int("public") for sysUpTime/ifNumber raised into a bare ``except``.
+
+        Decoding is delegated to pyasn1/pysnmp -- the same decoder
+        ``listeners/snmp_trap.py`` already uses -- because a structure-aware
+        decode is the only thing that can tell a community from a varbind.
 
         Args:
             data: Raw SNMP response bytes
+            oid: The OID that was requested; a varbind for anything else is not
+                an answer to this query and is refused
+            request_id: The id sent in the request; must be echoed back
 
         Returns:
-            Value as string, or None
+            Value as string, or None when the datagram does not answer this
+            request or the agent has no value for the OID
         """
+        global _warned_no_pysnmp
+
         try:
-            # Very simplified BER/ASN.1 parsing
-            # In production, use a proper library like pyasn1
+            from pyasn1.codec.ber import decoder as ber_decoder
+            from pysnmp.proto import api as snmp_api
+            from pysnmp.proto import rfc1905
+        except ImportError:
+            if not _warned_no_pysnmp:
+                _warned_no_pysnmp = True
+                logger.error(
+                    "pysnmp/pyasn1 not installed - SNMP identification is disabled. "
+                    "They are pinned dependencies; reinstall the agent."
+                )
+            return None
 
-            # Find the value in the varbind
-            # Look for common value types after OID
+        try:
+            # Sniff the version and decode against that module's ASN.1 spec.
+            # A generic decode cannot read the context-tagged PDU.
+            version = snmp_api.decodeMessageVersion(data)
+            p_mod = snmp_api.PROTOCOL_MODULES[version]
+            msg, _ = ber_decoder.decode(data, asn1Spec=p_mod.Message())
+            pdu = p_mod.apiMessage.get_pdu(msg)
 
-            i = 0
-            while i < len(data) - 2:
-                tag = data[i]
+            if int(p_mod.apiPDU.get_request_id(pdu)) != request_id:
+                logger.debug("SNMP response request-id mismatch for OID %s", oid)
+                return None
 
-                # Check for string types
-                if tag == 0x04:  # OCTET STRING
-                    length = data[i + 1]
-                    if length < 128:
-                        value = data[i + 2:i + 2 + length]
-                        # Return if it looks like text
-                        try:
-                            text = value.decode('utf-8', errors='ignore').strip()
-                            if text and len(text) > 0:
-                                # Skip if it's just nulls or control chars
-                                if any(c.isalnum() for c in text):
-                                    return text
-                        except Exception:
-                            pass
+            # noSuchName / genErr / etc. The agent answered; it has no value.
+            if int(p_mod.apiPDU.get_error_status(pdu)):
+                return None
 
-                # Check for integer
-                elif tag == 0x02:  # INTEGER
-                    length = data[i + 1]
-                    if length < 128 and length <= 4:
-                        value = 0
-                        for j in range(length):
-                            value = (value << 8) | data[i + 2 + j]
-                        # Continue searching for string values
+            for varbind_oid, value in p_mod.apiPDU.get_varbinds(pdu):
+                if str(varbind_oid) != oid:
+                    continue
+                return self._render_varbind_value(value, rfc1905)
 
-                # Check for OID
-                elif tag == 0x06:  # OBJECT IDENTIFIER
-                    length = data[i + 1]
-                    if length < 128:
-                        i += 2 + length
-                        continue
-
-                # Check for timeticks
-                elif tag == 0x43:  # TimeTicks
-                    length = data[i + 1]
-                    if length < 128 and length <= 4:
-                        value = 0
-                        for j in range(length):
-                            value = (value << 8) | data[i + 2 + j]
-                        return str(value)
-
-                # Check for counter/gauge
-                elif tag in (0x41, 0x42):  # Counter32, Gauge32
-                    length = data[i + 1]
-                    if length < 128 and length <= 4:
-                        value = 0
-                        for j in range(length):
-                            value = (value << 8) | data[i + 2 + j]
-                        return str(value)
-
-                i += 1
-
+            logger.debug("SNMP response carried no varbind for %s", oid)
             return None
 
         except Exception as e:
             logger.debug(f"SNMP parse error: {e}")
             return None
+
+    @staticmethod
+    def _render_varbind_value(value: Any, rfc1905: Any) -> str | None:
+        """
+        Render one varbind value as the string the SNMPResult fields expect.
+
+        ``prettyPrint()`` rather than ``str()``: str() on an IpAddress returns
+        its four raw bytes rather than "10.0.0.1", and on a binary OCTET STRING
+        it returns mojibake -- either of which would land verbatim in the device
+        inventory. prettyPrint gives "10.0.0.1" and "0x00ff10", and leaves
+        ordinary text and integers exactly as str() would, so
+        ``int(uptime_raw)`` in ``_try_snmp_query`` still works.
+
+        The exception types must be rejected BEFORE that, because their
+        prettyPrint is an English sentence ("No Such Object currently exists at
+        this OID") which would otherwise be stored as the device's serial.
+        """
+        if isinstance(
+            value,
+            (
+                rfc1905.NoSuchObject,
+                rfc1905.NoSuchInstance,
+                rfc1905.EndOfMibView,
+            ),
+        ):
+            return None
+
+        text = value.prettyPrint().strip()
+        return text or None
 
     def _analyze_snmp_result(self, result: SNMPResult) -> dict:
         """

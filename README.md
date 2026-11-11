@@ -2,7 +2,7 @@
 
 Site-local discovery daemon for the [FreeSDN](https://freesdn.org) platform.
 
-**License:** MIT &nbsp;|&nbsp; **Releases:** [GitHub Releases](https://github.com/freesdn/freesdn-agent/releases) (signed) &nbsp;|&nbsp; **Core:** [github.com/freesdn/freesdn](https://github.com/freesdn/freesdn)
+**License:** MIT &nbsp;|&nbsp; **Releases:** [GitHub Releases](https://github.com/freesdn/freesdn-agent/releases) (checksummed) &nbsp;|&nbsp; **Core:** [github.com/freesdn/freesdn](https://github.com/freesdn/freesdn)
 
 ---
 
@@ -37,19 +37,25 @@ Download from the
 Verify what you downloaded before running it - see
 [Release integrity](#release-integrity) below.
 
-Linux gets a Debian package; Windows and macOS ship as standalone binaries.
+Linux x86-64 gets a Debian package; Windows x86-64 and macOS Apple Silicon
+(ARM64) ship as standalone binaries. The macOS daemon is experimental.
 There is no MSI and no `.pkg` installer yet.
 
 **Linux (deb)**
 
 ```bash
 sudo dpkg -i freesdn-agent_*.deb
-sudo freesdn-agent register --server https://freesdn.example.com --site-id <uuid>
+# Provision the service account's Secret Service and register as described
+# in DEPLOYMENT.md, then approve the agent in the FreeSDN UI.
 sudo systemctl enable --now freesdn-agent
 ```
 
 The package installs a systemd unit that runs as a dedicated `freesdn-agent`
 service user with `AmbientCapabilities=CAP_NET_RAW`, not as root.
+Registration must use that account, `/opt/freesdn-agent/config`, and the same
+unlocked Secret Service/D-Bus session as the service. The package does not
+provision a credential store. Follow the [Linux service runbook](DEPLOYMENT.md#linux-systemd)
+and verify `Stored in keyring` before enabling the daemon.
 
 **Windows (standalone binary)**
 
@@ -64,9 +70,12 @@ service user with `AmbientCapabilities=CAP_NET_RAW`, not as root.
 
 ```bash
 chmod +x macos-freesdn-agent
-sudo ./macos-freesdn-agent register --server https://freesdn.example.com --site-id <uuid>
-sudo ./macos-freesdn-agent daemon
+./macos-freesdn-agent register --server https://freesdn.example.com --site-id <uuid>
+./macos-freesdn-agent daemon
 ```
+
+Run registration and the daemon as the same user with access to the same
+unlocked login keychain. A launchd service requires separate acceptance.
 
 macOS binaries are not notarised, so Gatekeeper will block the first run.
 Clear the quarantine attribute yourself if you accept that:
@@ -126,11 +135,14 @@ the web UI are pushed to the agent over WebSocket.
 
 ## Platforms
 
-| Platform | Status |
+| Binary platform | Qualification scope |
 |---|---|
-| Windows 10 / 11 | Primary |
-| Ubuntu 22.04+ | Supported (root needed for raw-socket scans) |
-| macOS 12+ | Supported |
+| Windows x86-64 | Daemon/desktop builds and tests on the current hosted Windows runner; actual desktop initialization checked. Windows service installation is separate. |
+| Ubuntu 22.04+ x86-64 | Built on Ubuntu 22.04; actual daemon package/service and controller connection exercised on Ubuntu 24.04. Desktop initialization checked. |
+| macOS Apple Silicon (ARM64) | Experimental daemon, built and tested on the current hosted macOS runner. No Intel binary, notarization, launchd or older macOS acceptance. |
+
+Source installation on another OS or architecture does not establish binary
+compatibility or expand this scope.
 
 Raw-socket scans (LLDP, some ARP variants) need Administrator on Windows or
 root on Linux/macOS. Plain ping and TCP-connect scans work without elevated

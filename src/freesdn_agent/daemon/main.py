@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 
 from freesdn_agent import __version__
 from freesdn_agent.core.config import Config, get_config
+from freesdn_agent.core.exceptions import AgentRejected
 
 logger = logging.getLogger("freesdn_agent.daemon")
 
@@ -45,7 +46,7 @@ class AgentDaemon:
         from freesdn_agent.listeners import ListenerManager
         from freesdn_agent.services.async_scan_manager import AsyncScanManager
         from freesdn_agent.services.heartbeat import HeartbeatService
-        from freesdn_agent.services.rollback import check_rollback_needed, clear_rollback_marker
+        from freesdn_agent.services.rollback import check_rollback_needed
         from freesdn_agent.services.scheduler import SchedulerService
         from freesdn_agent.services.task_executor import TaskExecutor
         from freesdn_agent.services.updater import UpdaterService
@@ -78,6 +79,11 @@ class AgentDaemon:
             site_id=daemon_cfg.site_id,
             reconnect_delay=daemon_cfg.reconnect_delay,
             reconnect_max_delay=daemon_cfg.reconnect_max_delay,
+            # Registration hands back the server's own WS endpoint and the CLI
+            # stores it; it was written, printed and cleared but never read by
+            # anything, so editing it to fix a connection problem -- the obvious
+            # thing for an operator to try -- did nothing.
+            websocket_url=daemon_cfg.websocket_url,
         )
 
         self._heartbeat = HeartbeatService(
@@ -113,20 +119,83 @@ class AgentDaemon:
         # Register incoming-message handler
         self._ws_client.on_command = self._task_executor.handle_command
 
-        # Clear rollback marker once heartbeat succeeds
-        self._heartbeat.on_first_heartbeat = clear_rollback_marker
+        # NOT wired: ``on_first_heartbeat = clear_rollback_marker``.
+        #
+        # ``send_report`` only puts a message on the local send queue -- it does
+        # not wait for the server to receive or acknowledge it -- so that callback
+        # fired seconds into boot and DELETED the rollback marker before the
+        # 60-second crash window could elapse. A binary that then died at t=10s
+        # left the next boot with no marker and no way to roll back, so a bad
+        # update could restart-loop indefinitely. It defeated the window entirely.
+        #
+        # Nothing needs to replace it: ``check_rollback_needed`` clears the marker
+        # itself on a later startup once ``first_boot_at`` is older than the
+        # window, which is the actual "this update is healthy" signal.
 
-        # Run all subsystems concurrently
-        try:
-            await asyncio.gather(
-                self._ws_client.run(),
-                self._heartbeat.run(),
-                self._listener_manager.run(),
-                self._updater.run(),
-                self._scheduler.run(),
+        # Run all subsystems concurrently.
+        #
+        # asyncio.wait(FIRST_COMPLETED), not gather: gather with the default
+        # return_exceptions=False keeps waiting on the rest when one coroutine
+        # RETURNS, and ws_client.run() used to return -- quietly, no exception --
+        # the moment the control plane refused authentication. The daemon then
+        # lived on for ever: systemctl reported active(running), the heartbeat
+        # loop ticked against a dead socket, scheduled scans queued into a
+        # 500-slot queue that drops the oldest, the UI showed the agent offline,
+        # and systemd's Restart=always never fired because nothing exited.
+        tasks = [
+            asyncio.create_task(coro, name=name)
+            for name, coro in (
+                ("websocket", self._ws_client.run()),
+                ("heartbeat", self._heartbeat.run()),
+                ("listeners", self._listener_manager.run()),
+                ("updater", self._updater.run()),
+                ("scheduler", self._scheduler.run()),
             )
+        ]
+        try:
+            pending = set(tasks)
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                # Empty listener configurations and disabled/source-install
+                # updaters return normally. They do not own the daemon's life.
+                # Keep supervising the connection, heartbeat and scheduler;
+                # exceptions from any subsystem still stop the whole daemon.
+                if self._running and all(
+                    task.get_name() in {"listeners", "updater"}
+                    and not task.cancelled()
+                    and task.exception() is None
+                    for task in done
+                ):
+                    continue
+                break
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+            first_error: BaseException | None = None
+            for task in done:
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is not None:
+                    logger.error("Subsystem %s failed: %s", task.get_name(), exc)
+                    if first_error is None:
+                        first_error = exc
+                elif self._running:
+                    # Not a shutdown we asked for: a loop that is supposed to
+                    # run until stop() came back on its own.
+                    logger.warning(
+                        "Subsystem %s stopped on its own — shutting the daemon down",
+                        task.get_name(),
+                    )
+            if first_error is not None:
+                raise first_error
         except asyncio.CancelledError:
             logger.info("Daemon tasks cancelled — shutting down")
+            # Synchronous cancel only: awaiting them here, inside the handler
+            # for our own cancellation, re-delivers it and skips stop().
+            for task in tasks:
+                task.cancel()
         finally:
             await self.stop()
 
@@ -184,8 +253,8 @@ def _setup_logging(config: Config) -> None:
     )
 
 
-def run_daemon(config: Config | None = None) -> None:
-    """Entry point called by the CLI."""
+def run_daemon(config: Config | None = None) -> int:
+    """Entry point called by the CLI. Returns the process exit code."""
     config = config or get_config()
     _setup_logging(config)
 
@@ -204,7 +273,19 @@ def run_daemon(config: Config | None = None) -> None:
 
     try:
         loop.run_until_complete(daemon.start())
+        return 0
     except KeyboardInterrupt:
         loop.run_until_complete(daemon.stop())
+        return 0
+    except AgentRejected as e:
+        # Non-zero so `systemctl status` says failed and the journal carries a
+        # reason. Retrying is pointless here -- an operator has to re-register
+        # or fix site_id -- but sitting there looking healthy is worse.
+        logger.error(
+            "Agent rejected by the control plane: %s. "
+            "Re-run 'freesdn-agent register' or correct site_id in the config.",
+            e,
+        )
+        return 1
     finally:
         loop.close()

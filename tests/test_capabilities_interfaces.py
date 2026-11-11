@@ -14,7 +14,12 @@ The improved enumeration:
 
 from __future__ import annotations
 
+import builtins
+import importlib
+import sys
 from unittest.mock import MagicMock, patch
+
+from freesdn_agent.services.capabilities import compute_capabilities
 
 
 class TestListInterfacesFiltering:
@@ -172,3 +177,96 @@ class TestComputeCapabilitiesIntegration:
         # On the dev box this should be the friendly-name list, not GUIDs
         # — but we can only assert shape, not content, without making
         # the test fragile to the test runner's host.
+
+
+class TestScanTypeAdvertisement:
+    """
+    A released agent could not run a Camera Scan.
+
+    ``compute_capabilities`` added "onvif" and "sadp" to the advertised scanner
+    list only ``if has_scapy``, and ``composites["camera"]`` needs both -- so
+    "camera" was appended to scan_types only when scapy was importable. scapy is
+    deliberately NOT in the shipped dependency set: it is GPL-2.0-only, pyproject
+    moves it to the optional ``[capture]`` extra, and the hash-locked
+    requirements-release.txt every binary is built from contains no scapy at all.
+    So on 100% of released agents that branch was never taken.
+
+    The backend turns the advertisement into a hard gate
+    (agent_schedules.py and agents.py both 400 an unsupported scan_type), so the
+    operator got::
+
+        Agent <name> does not support scan_type 'camera'.
+        Supported: ['full','iot','port','quick','voip','windows']
+
+    while a 'full' scan on the same agent ran onvif and sadp happily, and
+    ``freesdn-agent scan --type camera`` worked from the CLI.
+
+    The premise was simply wrong: neither scanner imports scapy, and both
+    declare ``REQUIRES_ROOT = False`` with an in-code comment saying why.
+    """
+
+    @staticmethod
+    def _without_scapy(monkeypatch):
+        """Reproduce a released build: scapy present nowhere."""
+        real_import = builtins.__import__
+
+        def guarded(name, *args, **kwargs):
+            if name == "scapy" or name.startswith("scapy."):
+                raise ImportError("scapy is not shipped (GPL-2.0-only)")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", guarded)
+
+    def test_camera_is_advertised_on_a_shipped_build(self, monkeypatch) -> None:
+        self._without_scapy(monkeypatch)
+
+        caps = compute_capabilities("1.0.3")
+
+        assert caps["has_scapy"] is False, "the test did not reproduce a shipped build"
+        assert "camera" in caps["scan_types"], (
+            "the one scan profile aimed at the camera module is unschedulable"
+        )
+
+    def test_the_camera_scanners_are_advertised_without_scapy(self, monkeypatch) -> None:
+        self._without_scapy(monkeypatch)
+
+        scanners = compute_capabilities("1.0.3")["scanners"]
+
+        assert "onvif" in scanners
+        assert "sadp" in scanners
+
+    def test_the_camera_scanners_really_do_not_need_scapy(self, monkeypatch) -> None:
+        """
+        The premise, not just the advertisement. If either of these ever grows a
+        scapy import, the gate should come back -- and this fails first.
+        """
+        self._without_scapy(monkeypatch)
+        # A capture-enabled test run may already have imported Scapy. Remove
+        # only for this test and restore with monkeypatch; the guarded import
+        # still proves that camera scanners cannot depend on it.
+        for name in tuple(sys.modules):
+            if name == "scapy" or name.startswith("scapy."):
+                monkeypatch.delitem(sys.modules, name)
+
+        for module, cls_name in (
+            ("freesdn_agent.scanners.onvif", "ONVIFScanner"),
+            ("freesdn_agent.scanners.sadp", "SADPScanner"),
+        ):
+            monkeypatch.delitem(sys.modules, module, raising=False)
+            cls = getattr(importlib.import_module(module), cls_name)
+            assert cls.REQUIRES_ROOT is False, f"{cls_name} now claims it needs root"
+
+        assert "scapy" not in sys.modules
+
+    def test_arp_and_the_l2_listeners_are_still_gated(self, monkeypatch) -> None:
+        """
+        The gate is load-bearing for raw L2 capture; only the camera scanners
+        were caught by it wrongly. Widening it further would ship an
+        advertisement the agent cannot honour.
+        """
+        self._without_scapy(monkeypatch)
+
+        caps = compute_capabilities("1.0.3")
+
+        assert "arp" not in caps["scanners"]
+        assert caps["listeners"] == []

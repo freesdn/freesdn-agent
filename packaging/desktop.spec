@@ -77,6 +77,10 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
+        # All agent HTTP/WebSocket traffic uses Python clients. PySide's Windows
+        # package opportunistically imports QtNetwork and otherwise bundles a
+        # second, older OpenSSL runtime which this widgets-only UI never uses.
+        "PySide6.QtNetwork",
         "tkinter",
         "_tkinter",
         "matplotlib",

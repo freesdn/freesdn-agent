@@ -3,11 +3,11 @@
 #
 # Exact-version pins for the FreeSDN agent (FSDN-POSTFIX-013 supply-chain fix).
 # All dependencies are pinned to == so dev installs are reproducible.
-# For release builds use requirements-release.txt (which will carry --hash=sha256
-# annotations once generated via pip-compile --generate-hashes).
+# For release builds use the generated hash-locked requirements-release.txt
+# (desktop) or requirements-daemon-release.txt (headless daemon).
 
-# Qt Framework (desktop only; excluded from daemon builds via [daemon] extra)
-PySide6==6.11.1
+# Desktop dependency set. Headless installs use pyproject base/[daemon] or requirements-daemon-release.txt.
+PySide6==6.11.3
 
 # Network Scanning
 netifaces==0.11.0
@@ -17,20 +17,20 @@ netifaces==0.11.0
 # guarded — absent, ARP/LLDP/CDP/DHCP capture auto-disable; the agent still runs.
 # NOT included in the base requirements-release.txt lock; ship via a separate
 # requirements-capture.txt if L2 capture is needed.
-scapy==2.7.0
+scapy==2.8.0
 
 # Protocol-Specific Discovery
 wsdiscovery==2.1.2
-zeroconf==0.150.0
-async-upnp-client==0.47.0
-pysnmp==7.1.28
+zeroconf==0.154.0
+async-upnp-client==0.49.0
+pysnmp==7.1.32
 
 # HTTP/WebSocket Client
 httpx==0.28.1
-websockets==16.0
+websockets==17.4
 
 # Data Validation & Models
-pydantic==2.13.4
+pydantic==2.14.3
 
 # Secure Credential Storage
 keyring==25.7.0
@@ -45,12 +45,15 @@ mac-vendor-lookup==0.1.15
 psutil==7.2.2
 
 # Async Compatibility
-anyio==4.14.1
+anyio==4.16.0
 
 # Security-pinned transitives (Dependabot GHSA fixes). Pulled in transitively but
 # pinned explicitly to force the patched versions. After changing, regenerate the
 # hash-locked requirements-release.txt (uv/pip-compile --generate-hashes) and run
 # the agent test suite — these are the SHIPPED versions.
-cryptography==50.0.0
-pyasn1==0.6.4
-aiohttp==3.14.3
+cryptography==50.0.2
+pyasn1==0.6.5
+aiohttp==3.14.5
+
+# Direct runtime dependency of desktop crash/lock helpers.
+platformdirs==4.14.5

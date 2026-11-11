@@ -79,7 +79,8 @@ scans, passive LLDP, auto-update).
 ```bash
 # After downloading the package
 sudo dpkg -i freesdn-agent_*.deb
-sudo freesdn-agent register --server https://freesdn.example.com --site-id <uuid>
+# Configure Secret Service and register as the dedicated service account:
+# see DEPLOYMENT.md, Linux (systemd). Approve the agent in the FreeSDN UI.
 sudo systemctl enable --now freesdn-agent
 journalctl -u freesdn-agent -f
 ```
@@ -87,7 +88,8 @@ journalctl -u freesdn-agent -f
 ### Windows
 
 ```powershell
-# After running the MSI installer
+# Download win64-freesdn-agent.exe from the release assets.
+# Place it in the path configured for NSSM below.
 freesdn-agent register --server https://freesdn.example.com --site-id <uuid>
 # Run as a Windows service via NSSM (see DEPLOYMENT.md for the full recipe):
 nssm install FreeSDN-Agent "C:\Program Files\FreeSDN Agent\freesdn-agent.exe" daemon
@@ -96,11 +98,20 @@ nssm start FreeSDN-Agent
 
 ### macOS
 
+The public release workflow provides the standalone `macos-freesdn-agent`
+for Apple Silicon (ARM64), currently experimental. It does not publish an Intel
+binary or `.pkg` installer. Hosted build/tests do not establish launchd,
+notarization or compatibility with older macOS versions. Run registration and the daemon
+as the same user so they share the login keychain:
+
 ```bash
-sudo installer -pkg freesdn-agent-*.pkg -target /
-sudo freesdn-agent register --server https://freesdn.example.com --site-id <uuid>
-sudo launchctl load -w /Library/LaunchDaemons/com.freesdn.agent.plist
+chmod +x macos-freesdn-agent
+./macos-freesdn-agent register --server https://freesdn.example.com --site-id <uuid>
+./macos-freesdn-agent daemon
 ```
+
+The experimental packaging scripts do not establish macOS installation or
+service acceptance. See `DEPLOYMENT.md` for the separate launchd recipe.
 
 ## Configuration
 

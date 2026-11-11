@@ -37,6 +37,7 @@ echo "Building ${OUTPUT} ..."
 
 # -- Directory structure --
 mkdir -p "${BUILD_DIR}${INSTALL_DIR}/bin"
+mkdir -p "${BUILD_DIR}${INSTALL_DIR}/config"
 mkdir -p "${BUILD_DIR}/usr/local/bin"
 mkdir -p "${BUILD_DIR}/etc/systemd/system"
 mkdir -p "${BUILD_DIR}/var/log/freesdn-agent"
@@ -63,6 +64,13 @@ Restart=always
 RestartSec=10
 User=freesdn-agent
 Group=freesdn-agent
+# The service account is created --no-create-home, and the daemon resolves its
+# config through appdirs.user_config_dir (XDG). Without this the daemon looks
+# under a home that does not exist, while `sudo freesdn-agent register` writes
+# to /root/.config -- which ProtectHome=true then hides from it. The daemon
+# reported "Agent not registered" after a textbook install. Pin one path both
+# sides use; it is inside ReadWritePaths and chowned to the service user.
+Environment=XDG_CONFIG_HOME=/opt/freesdn-agent/config
 AmbientCapabilities=CAP_NET_RAW
 
 StandardOutput=journal
@@ -114,15 +122,26 @@ fi
 # Ensure directories are owned by service user
 chown -R freesdn-agent:freesdn-agent /opt/freesdn-agent /var/log/freesdn-agent 2>/dev/null || true
 
-# Set CAP_NET_RAW on the binary so it works without root
-setcap cap_net_raw+ep /opt/freesdn-agent/bin/freesdn-agent 2>/dev/null || true
+# File capabilities make the PyInstaller one-file parent non-dumpable, which
+# prevents its child from validating /proc/<parent>/exe and aborts startup.
+# The unit grants CAP_NET_RAW through AmbientCapabilities instead. Clear any
+# legacy file capability on upgrade; direct raw-socket CLI use still needs root.
+setcap -r /opt/freesdn-agent/bin/freesdn-agent 2>/dev/null || true
 
 systemctl daemon-reload
 echo ""
 echo "FreeSDN Agent installed."
 echo ""
 echo "Next steps:"
-echo "  1. Register:  sudo freesdn-agent register --server https://your-freesdn.com"
+echo "  0. Provision an unlocked Secret Service and D-Bus session for freesdn-agent."
+echo "     Set its DBUS_SESSION_BUS_ADDRESS in the service override and registration"
+echo "     environment. See DEPLOYMENT.md; the package does not create a keyring."
+echo "  1. Register:  sudo -u freesdn-agent env XDG_CONFIG_HOME=/opt/freesdn-agent/config \\"
+echo "                  DBUS_SESSION_BUS_ADDRESS=<your-service-user-bus-address> \\"
+echo "                  /opt/freesdn-agent/bin/freesdn-agent register \\"
+echo "                    --server https://your-freesdn.com --site-id <SITE-UUID>"
+echo "                (--site-id is required; the backend rejects a registration without it)"
+echo "                (registering as root writes to /root/.config, which the daemon cannot read)"
 echo "  2. Approve the agent in FreeSDN UI → Agents"
 echo "  3. Start:     sudo systemctl enable --now freesdn-agent"
 echo ""

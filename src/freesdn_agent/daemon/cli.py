@@ -2,7 +2,7 @@
 CLI interface for FreeSDN Agent.
 
 Commands:
-  freesdn-agent register  --server URL --name NAME [--site-id UUID]
+  freesdn-agent register  --server URL --site-id UUID [--name NAME]
   freesdn-agent daemon    [--foreground]
   freesdn-agent status
   freesdn-agent scan      --type quick --targets 192.168.1.0/24
@@ -40,7 +40,12 @@ def main(argv: list[str] | None = None) -> int:
     reg = sub.add_parser("register", help="Register this agent with a FreeSDN server")
     reg.add_argument("--server", required=True, help="FreeSDN server URL")
     reg.add_argument("--name", default=None, help="Agent display name (default: hostname)")
-    reg.add_argument("--site-id", default=None, help="Site UUID to assign to")
+    # Required, not optional. AgentRegisterRequest declares `site_id: UUID`
+    # with no default, so a payload without it can never be accepted -- the
+    # optional branch was dead on arrival against every backend version. It
+    # surfaced as a raw Pydantic 422 body on the very FIRST command of a fresh
+    # install, because the .deb/.pkg postinst printed the command without it.
+    reg.add_argument("--site-id", required=True, help="Site UUID to assign to (required)")
     reg.add_argument("--agent-type", default="site", help="Agent type (site, scanner, collector)")
     reg.add_argument("--description", default="", help="Agent description")
 
@@ -136,6 +141,29 @@ def main(argv: list[str] | None = None) -> int:
 # register
 # -----------------------------------------------------------------
 
+def _describe_422(resp) -> str:
+    """Turn FastAPI's validation error body into one readable line.
+
+    ``{"detail":[{"type":"missing","loc":["body","site_id"],...}]}`` is not
+    something to put in front of an operator on the first command they run.
+    """
+    try:
+        detail = resp.json().get("detail")
+    except Exception:
+        return resp.text
+
+    if not isinstance(detail, list):
+        return str(detail)
+
+    parts = []
+    for item in detail:
+        if not isinstance(item, dict):
+            continue
+        field = ".".join(str(x) for x in item.get("loc", [])[1:]) or "request"
+        parts.append(f"{field}: {item.get('msg', 'invalid')}")
+    return "; ".join(parts) or resp.text
+
+
 def _cmd_register(args: argparse.Namespace) -> int:
     """Register this agent with the FreeSDN control plane."""
     import httpx
@@ -147,11 +175,10 @@ def _cmd_register(args: argparse.Namespace) -> int:
 
     payload = {
         "name": name,
+        "site_id": args.site_id,
         "agent_type": args.agent_type,
         "description": args.description or f"Agent on {platform.node()} ({platform.system()})",
     }
-    if args.site_id:
-        payload["site_id"] = args.site_id
 
     try:
         # One login path for the whole CLI. This used to be a second, subtly
@@ -168,6 +195,14 @@ def _cmd_register(args: argparse.Namespace) -> int:
         # handles it.
         try:
             resp = client.post("/api/v1/agents/register", json=payload, headers=headers)
+            if resp.status_code == 422:
+                # A raw Pydantic error body is not an error message. Name the
+                # fields the server rejected instead.
+                print(
+                    f"Registration rejected by the server: {_describe_422(resp)}",
+                    file=sys.stderr,
+                )
+                return 1
             if resp.status_code not in (200, 201):
                 print(f"Registration failed: {resp.status_code} — {resp.text}", file=sys.stderr)
                 return 1
@@ -185,9 +220,35 @@ def _cmd_register(args: argparse.Namespace) -> int:
         config.daemon.agent_id = agent_id
         config.daemon.server_url = server
         config.daemon.websocket_url = ws_url
-        if args.site_id:
-            config.daemon.site_id = args.site_id
+        config.daemon.site_id = args.site_id
         config.save()
+
+        # Pin the release-signing key fingerprint handed back by registration.
+        #
+        # This is the trust anchor for auto-update. It is provisioned HERE, at an
+        # authenticated and operator-approved step, precisely because fetching
+        # the key from the update feed on first contact proves nothing: a
+        # compromised backend would serve its own key alongside its own binary
+        # and signature. Without this pin the updater fails closed.
+        release_fp = data.get("release_key_sha256", "")
+        if release_fp:
+            from freesdn_agent.services.updater import UpdaterService
+
+            if UpdaterService.persist_release_key_fp(release_fp):
+                print(f"Release-signing key pinned ({release_fp[:16]}…).")
+            else:
+                print(
+                    "WARNING: could not pin the release-signing key — automatic "
+                    "updates will refuse to run until this is fixed.",
+                    file=sys.stderr,
+                )
+        else:
+            print(
+                "WARNING: the server returned no release-signing key fingerprint; "
+                "automatic updates will refuse to run. Upgrade the backend or set "
+                "release_public_key_sha256 manually.",
+                file=sys.stderr,
+            )
 
         # Save agent key to keyring
         try:
@@ -235,8 +296,10 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     print(f"Starting FreeSDN Agent Daemon v{__version__} …")
     print(f"  Agent ID: {config.daemon.agent_id}")
     print(f"  Server:   {config.daemon.server_url}")
-    run_daemon(config)
-    return 0
+    # Propagate the daemon's exit code: a `return 0` here hid a fatal
+    # credential rejection behind a clean exit, which is exactly what a
+    # service manager reads as "it finished, nothing wrong".
+    return run_daemon(config)
 
 
 # -----------------------------------------------------------------
@@ -255,7 +318,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
     if not d.agent_id:
         print("  Status:    Not registered")
         print()
-        print("  Run 'freesdn-agent register --server <URL>' to get started.")
+        print(
+            "  Run 'freesdn-agent register --server <URL> --site-id <UUID>' "
+            "to get started."
+        )
         return 0
 
     print(f"  Agent ID:  {d.agent_id}")

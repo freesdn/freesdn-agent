@@ -2,8 +2,16 @@
 
 The backend uses this to:
 - Filter scan_type choices in the schedule-create UI to what THIS
-  agent can actually run (no more "scheduled Camera Scan fails
-  forever because the agent lacks scapy" failure mode)
+  agent can actually run
+
+  That filter is a 400 on schedule-create and on POST /agents/{id}/scan,
+  so anything NOT advertised here is a scan type the operator cannot
+  launch. Advertise only what genuinely cannot run: the belief that a
+  Camera Scan needs scapy is what made "camera" unavailable on 100% of
+  released agents (scapy is GPL-2.0-only and deliberately absent from
+  requirements-release.txt), even though ONVIF and SADP import nothing
+  but socket/struct/uuid/ElementTree and both declare REQUIRES_ROOT =
+  False. Only ARP and the LLDP/CDP listeners need scapy + raw sockets.
 - Surface platform / privilege info on the per-agent detail page
 - Validate scan_type on schedule create against the targeted agent's
   capabilities
@@ -115,11 +123,16 @@ def compute_capabilities(agent_version: str) -> dict:
         "mdns",        # multicast — needs UDP socket bind
         "ssdp",
         "snmp",
+        # ONVIF WS-Discovery and Hikvision SADP are plain UDP multicast /
+        # broadcast on layer 3. They were gated behind has_scapy, which is
+        # never true in a released build, so "camera" -- the one profile
+        # aimed at the product's camera module -- was the only scan type an
+        # operator could not schedule or launch, on every install. The same
+        # two scanners ran fine inside a 'full' scan the whole time.
+        "onvif",
+        "sadp",
     ]
     # Scanners that need raw sockets (scapy + privilege)
-    if has_scapy:
-        scanners.append("onvif")
-        scanners.append("sadp")
     if has_scapy and has_root:
         scanners.insert(0, "arp")  # raw L2 frames
 
@@ -133,7 +146,7 @@ def compute_capabilities(agent_version: str) -> dict:
     scan_types: list[str] = []
     composites = {
         "quick": ["icmp"],  # arp optional
-        "camera": ["onvif", "sadp"],  # both scapy
+        "camera": ["onvif", "sadp"],  # layer-3 UDP; no scapy, no privileges
         "voip": ["sip", "mdns"],
         "iot": ["mdns", "ssdp"],
         "port": ["ports"],

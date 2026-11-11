@@ -17,13 +17,32 @@ from datetime import UTC, datetime
 from typing import Any
 
 import websockets
+from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import (
     ConnectionClosed,
     ConnectionClosedError,
-    InvalidStatusCode,
+    InvalidStatus,
 )
 
+from freesdn_agent.core.exceptions import AgentRejected
+
 logger = logging.getLogger(__name__)
+
+#: auth_error messages the agent cannot recover from on its own -- the operator
+#: has to re-register or fix the config. Everything else is treated as
+#: TRANSIENT and keeps retrying on the backoff, which is what "Agent is not
+#: approved" needs: the .deb postinst tells the operator to enable the service
+#: and THEN get an admin to approve it, and until this list existed that order
+#: left the daemon permanently disconnected until someone restarted it by hand.
+#: Substring match, lowercased, against the backend's own strings
+#: (backend app/api/v1/endpoints/agents.py) -- the close code is 4003 for every
+#: one of them alike, so the message is the only signal on the wire.
+FATAL_AUTH_ERRORS = (
+    "invalid credentials",
+    "invalid agent id",
+    "site mismatch",
+    "missing agent_key",
+)
 
 
 class AgentWSClient:
@@ -44,19 +63,31 @@ class AgentWSClient:
         site_id: str,
         reconnect_delay: int = 5,
         reconnect_max_delay: int = 300,
+        websocket_url: str = "",
     ):
         self.agent_id = agent_id
         self.site_id = site_id
 
-        # Build WebSocket URL from server URL
-        ws_scheme = "wss" if server_url.startswith("https") else "ws"
-        host = server_url.replace("https://", "").replace("http://", "").rstrip("/")
-        self.ws_url = f"{ws_scheme}://{host}/api/v1/agents/ws/{agent_id}"
+        # The server tells us its own WS endpoint at registration and the CLI
+        # already stores it. Prefer it: the backend builds that URL from
+        # PUBLIC_BASE_URL plus API_V1_PREFIX, and API_V1_PREFIX is
+        # operator-settable (.env.example). Deriving our own hardcoded
+        # "/api/v1/..." path meant any deployment that moved the prefix -- or
+        # whose public WS host differs from the --server value used to register
+        # -- had the server compute the right URL, hand it over, and the agent
+        # silently dial the wrong one. Falls back to the derived form for
+        # configs written before this was read (and by older backends).
+        if websocket_url:
+            self.ws_url = websocket_url
+        else:
+            ws_scheme = "wss" if server_url.startswith("https") else "ws"
+            host = server_url.replace("https://", "").replace("http://", "").rstrip("/")
+            self.ws_url = f"{ws_scheme}://{host}/api/v1/agents/ws/{agent_id}"
 
         self._reconnect_delay = reconnect_delay
         self._reconnect_max_delay = reconnect_max_delay
 
-        self._ws: websockets.WebSocketClientProtocol | None = None
+        self._ws: ClientConnection | None = None
         self._send_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=500)
         self._running = False
         self._connected = False
@@ -156,7 +187,11 @@ class AgentWSClient:
         """
         Run the WebSocket client with automatic reconnection.
 
-        This coroutine never returns until close() is called.
+        Returns only when close() is called, or raises ``AgentRejected`` when
+        the control plane refuses these credentials for good. It must never
+        RETURN on a refusal: ``AgentDaemon.start()`` runs this alongside four
+        other loops, so a quiet return leaves the process alive with a dead
+        socket and nothing to restart.
         """
         self._running = True
         self._agent_key = self._load_agent_key()
@@ -176,10 +211,26 @@ class AgentWSClient:
                 # few cycles failing earlier.
                 if self._connected:
                     delay = self._reconnect_delay
-            except InvalidStatusCode as e:
-                logger.error("WebSocket connection rejected (HTTP %s)", e.status_code)
+            except InvalidStatus as e:
+                # In the pinned websockets (16.0 when this was written, 17.4
+                # now), `websockets.connect` is the asyncio client and a
+                # rejected handshake raises InvalidStatus. The clause here used
+                # to name InvalidStatusCode, the legacy client's exception and
+                # an unrelated SIBLING of InvalidStatus, not a base class -- so
+                # it matched nothing and every rejected handshake (a proxy 502,
+                # a 403 from the CSRF layer, a wrong base URL) fell through to
+                # "Unexpected WebSocket error" with a full traceback, once per
+                # backoff interval.
+                logger.error("WebSocket connection rejected (HTTP %s)", e.response.status_code)
             except asyncio.CancelledError:
                 break
+            except AgentRejected:
+                # Fatal: no amount of retrying fixes a bad key or the wrong
+                # site. Let it out so the daemon stops and the service manager
+                # reports a failure instead of a healthy-looking process.
+                self._connected = False
+                self._running = False
+                raise
             except Exception:
                 logger.exception("Unexpected WebSocket error")
 
@@ -229,15 +280,31 @@ class AgentWSClient:
                 # Buffer non-auth messages received during handshake
                 pre_auth_buffer.append(msg)
                 if len(pre_auth_buffer) > 20:  # safety bound
+                    # Drop THIS handshake, not the client. Clearing _running
+                    # here made a transient flood of bootstrap pushes a
+                    # permanent disconnect for the life of the process, the
+                    # same shape as the auth_error bug below.
                     logger.warning(
                         "Pre-auth buffer overflow — dropping handshake",
                     )
-                    self._running = False
                     return
 
             if auth_response.get("type") == "auth_error":
-                logger.error("Authentication failed: %s", auth_response.get("message"))
-                self._running = False
+                # Clearing _running here stopped the reconnect loop for the
+                # LIFE OF THE PROCESS, and run() returned without raising, so
+                # the daemon's asyncio.gather kept waiting on the other four
+                # loops and nothing ever exited. The two states an admin clears
+                # in the UI -- not approved, disabled -- are exactly the ones an
+                # operator hits following the .deb postinst, and the only cure
+                # was a manual systemctl restart nothing told them to run.
+                message = str(auth_response.get("message") or "")
+                if any(f in message.lower() for f in FATAL_AUTH_ERRORS):
+                    raise AgentRejected(message or "authentication refused")
+                logger.error(
+                    "Authentication refused: %s — retrying; the agent will "
+                    "connect once it is approved and enabled in the FreeSDN UI",
+                    message or "no reason given",
+                )
                 return
 
             logger.info("Authenticated: %s", auth_response.get("message", "OK"))
@@ -293,27 +360,30 @@ class AgentWSClient:
             sender = asyncio.create_task(self._sender_loop(ws))
             receiver = asyncio.create_task(self._receiver_loop(ws))
 
-            done, pending = await asyncio.wait(
-                [sender, receiver],
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for task in pending:
-                task.cancel()
-            # Re-raise first exception from completed tasks
-            for task in done:
-                task.result()  # raises if the task had an exception
+            try:
+                done, _pending = await asyncio.wait(
+                    [sender, receiver],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                # Re-raise first exception from completed tasks.
+                for task in done:
+                    task.result()
+            finally:
+                # The daemon can cancel this connection while both loops are
+                # blocked. Own their cancellation and drain them before the
+                # connection or event loop closes, including on exceptions.
+                for task in (sender, receiver):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(sender, receiver, return_exceptions=True)
 
-    async def _sender_loop(
-        self, ws: websockets.WebSocketClientProtocol
-    ) -> None:
+    async def _sender_loop(self, ws: ClientConnection) -> None:
         """Send queued messages."""
         while self._running:
             msg = await self._send_queue.get()
             await ws.send(json.dumps(msg, default=str))
 
-    async def _receiver_loop(
-        self, ws: websockets.WebSocketClientProtocol
-    ) -> None:
+    async def _receiver_loop(self, ws: ClientConnection) -> None:
         """Receive and dispatch server commands.
 
         Commands are dispatched as concurrent tasks rather than awaited

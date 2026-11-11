@@ -14,7 +14,7 @@ import csv
 from collections.abc import Iterable
 from typing import IO, Any
 
-__all__ = ["EXPORT_COLUMNS", "export_row", "write_csv"]
+__all__ = ["EXPORT_COLUMNS", "csv_safe", "export_row", "write_csv"]
 
 #: Export columns, in the order an operator reads them. Deliberately the fields
 #: that IDENTIFY a device rather than every attribute on ScanResult -- a CSV
@@ -37,6 +37,32 @@ EXPORT_COLUMNS: list[str] = [
 ]
 
 
+#: Leading characters Excel / LibreOffice / Sheets read as the start of a
+#: formula. TAB and CR are here because both are stripped before the parse, so
+#: "\t=cmd|..." is evaluated exactly like "=cmd|...".
+_FORMULA_LEAD = ("=", "+", "-", "@", "\t", "\r")
+
+
+def csv_safe(value: str) -> str:
+    """Neutralise spreadsheet formula injection in one CSV cell.
+
+    Mirrors the backend's ``app/core/security_utils.py:csv_safe`` deliberately,
+    so the two exporters produce the same file for the same data.
+
+    Every value in this export comes off an UNAUTHENTICATED device on the
+    scanned LAN: hostname from DNS/NetBIOS/mDNS/SNMP sysName, vendor/model/
+    serial from SNMP, SSDP description XML, SADP and HTTP banners. A device
+    that names itself ``=cmd|'/c calc.exe'!A1`` lands that string in the
+    hostname column verbatim, and opening the export offers the operator -- who
+    is by construction running an elevated network-management tool -- a prompt
+    to execute it. A leading apostrophe forces the cell to text; csv.writer
+    still handles delimiter and quote escaping on top of this.
+    """
+    if not value:
+        return value
+    return "'" + value if value[0] in _FORMULA_LEAD else value
+
+
 def export_row(result: Any) -> list[str]:
     """One scan result as a row of strings.
 
@@ -46,6 +72,9 @@ def export_row(result: Any) -> list[str]:
 
     An enum is written as its value and a datetime as ISO-8601, so a column
     reads ``camera`` rather than ``DeviceType.CAMERA``.
+
+    Every cell goes through ``csv_safe`` here rather than in ``write_csv``, so
+    the GUI path and any future CLI export inherit it from one place.
     """
     row: list[str] = []
     for column in EXPORT_COLUMNS:
@@ -53,11 +82,11 @@ def export_row(result: Any) -> list[str]:
         if value is None:
             row.append("")
         elif hasattr(value, "value"):  # enum
-            row.append(str(value.value))
+            row.append(csv_safe(str(value.value)))
         elif hasattr(value, "isoformat"):  # datetime / date
             row.append(value.isoformat())
         else:
-            row.append(str(value))
+            row.append(csv_safe(str(value)))
     return row
 
 

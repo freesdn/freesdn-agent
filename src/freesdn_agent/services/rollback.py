@@ -18,6 +18,7 @@ Marker format (JSON):
 import hashlib
 import json
 import logging
+import os
 import shutil
 import sys
 from datetime import UTC, datetime
@@ -140,23 +141,48 @@ def check_rollback_needed() -> bool:
         _safe_delete(marker)
         return False
 
-    staged_at = data.get("staged_at", "")
+    # The window must measure whether the NEW binary survived, so it is timed
+    # from the first BOOT on that binary -- not from ``staged_at``.
+    #
+    # ``staged_at`` is written by ``write_rollback_marker`` immediately before
+    # ``_trigger_restart``, so on the first start after an update it is only
+    # seconds old. Comparing against it meant ``elapsed <= window`` was true on
+    # every healthy first boot, and the daemon rolled back the update it had
+    # just installed. Auto-update reverted itself every time; the "survived long
+    # enough" comment below describes the intent that the arithmetic never had.
+    first_boot_at = data.get("first_boot_at")
+    if not first_boot_at:
+        # First start on the new binary. Nothing can be concluded yet: record
+        # the boot and let it run. If it crashes and we are started again inside
+        # the window, the branch below rolls back.
+        data["first_boot_at"] = datetime.now(UTC).isoformat()
+        try:
+            marker.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            if sys.platform != "win32":
+                marker.chmod(0o600)
+        except OSError:
+            # Cannot record the boot -- fail SAFE by keeping the new binary
+            # rather than rolling back a healthy update.
+            logger.warning("Could not stamp first boot on rollback marker", exc_info=True)
+        logger.info("First start after update — monitoring for %ds", _ROLLBACK_WINDOW_SECONDS)
+        return False
+
     try:
-        staged_time = datetime.fromisoformat(staged_at)
+        boot_time = datetime.fromisoformat(first_boot_at)
         # Ensure timezone-aware comparison
-        if staged_time.tzinfo is None:
-            staged_time = staged_time.replace(tzinfo=UTC)
+        if boot_time.tzinfo is None:
+            boot_time = boot_time.replace(tzinfo=UTC)
     except (ValueError, TypeError):
         logger.warning("Invalid timestamp in rollback marker — removing")
         _safe_delete(marker)
         return False
 
-    elapsed = (datetime.now(UTC) - staged_time).total_seconds()
+    elapsed = (datetime.now(UTC) - boot_time).total_seconds()
 
     if elapsed > _ROLLBACK_WINDOW_SECONDS:
         # Previous startup survived long enough — update is healthy
         logger.info(
-            "Rollback marker found but aged %.0fs (> %ds) — update OK, clearing",
+            "Rollback marker found but the update has run %.0fs (> %ds) — OK, clearing",
             elapsed,
             _ROLLBACK_WINDOW_SECONDS,
         )
@@ -212,12 +238,41 @@ def _perform_rollback(marker_data: dict) -> bool:
     failed = binary.with_suffix(binary.suffix + ".failed")
 
     try:
-        # Move broken new binary aside
-        if binary.exists():
-            shutil.move(str(binary), str(failed))
-
-        # Restore previous binary
-        shutil.move(str(backup), str(binary))
+        # NEVER leave the active path empty.
+        #
+        # This used to move the active binary aside and THEN move the backup into
+        # place. If that second move failed transiently -- antivirus, a sharing
+        # violation, a filesystem error -- there was no active binary at all, and
+        # the handler below deleted the marker, so the next start could not even
+        # reach check_rollback_needed(). The agent was simply gone, and the
+        # three-attempt limit was unreachable because the counter died with the
+        # marker.
+        #
+        # Copy the backup to a sibling temp file, then os.replace() it over the
+        # active path: replace is atomic on POSIX and NTFS, so the active binary
+        # is either the bad one or the good one, never absent. Keep a copy of the
+        # bad image for diagnosis, but only AFTER the restore is safe.
+        staged = binary.with_suffix(binary.suffix + ".restoring")
+        shutil.copy2(str(backup), str(staged))
+        try:
+            # Keep a copy of the bad image for diagnosis -- but this is purely
+            # diagnostic, it is deleted again on success, and it must never
+            # decide whether recovery happens. Gating the restore on it meant a
+            # full disk or a locked file turned a recoverable crash-loop into a
+            # permanent one.
+            if binary.exists():
+                try:
+                    shutil.copy2(str(binary), str(failed))
+                except OSError:
+                    logger.warning(
+                        "Could not preserve the failed binary for diagnosis; "
+                        "continuing with the restore anyway",
+                        exc_info=True,
+                    )
+            os.replace(str(staged), str(binary))
+        finally:
+            _safe_delete(staged)
+        _safe_delete(backup)
 
         # Verify hash if available
         expected_hash = marker_data.get("previous_binary_hash", "")
@@ -248,7 +303,16 @@ def _perform_rollback(marker_data: dict) -> bool:
 
     except OSError:
         logger.exception("Rollback failed during file operations")
-        _safe_delete(_marker_path())
+        # KEEP the marker, with the attempt counted. Deleting it here threw away
+        # the retry state on the very first transient failure, so the documented
+        # three-attempt limit could never be reached and a recoverable situation
+        # became permanent. It is removed only on success, or by the explicit
+        # max-attempts branch in check_rollback_needed().
+        # The attempt is NOT counted here. check_rollback_needed() increments
+        # rollback_count and persists the marker BEFORE calling this function --
+        # deliberately, so an attempt that dies hard mid-restore is still counted.
+        # Incrementing again on this path spent two of the three attempts per
+        # failure, so the documented three-attempt budget was really two.
         return False
 
 
