@@ -10,8 +10,8 @@ FreeSDN control plane. The agent does two things:
 
 The GUI (`run.py` / FreeSDN Agent.exe) and the daemon
 (`freesdn-agent daemon`) share the same code and config. Use the GUI
-for one-off scans + initial registration. Use the daemon for ongoing
-unattended operation.
+for one-off scans. Use the daemon for ongoing unattended operation;
+register it on the command line (step 1).
 
 ## Prerequisites
 
@@ -20,13 +20,18 @@ unattended operation.
 - Raw-socket scans (LLDP, CDP, some ARP variants) need root on Linux
   or Administrator on Windows. Plain ping + TCP-connect scans work
   unprivileged.
-- The control plane must have a `RemoteAgent` row pre-registered for
-  this host. Register either via the web UI (Site detail → Agent tab
-  → Register agent) or via the CLI `freesdn-agent register`.
+- A FreeSDN account that may add agents (site administrator or higher) and
+  the UUID of the agent's site: open the site in FreeSDN and take it from the
+  address bar.
+- Register from this host, with `freesdn-agent register` (step 1). It creates
+  the agent in FreeSDN and keeps its id and key here. An agent registered in
+  the web UI cannot be used: no command of the agent takes its key.
 
 ## 1. Register the agent
 
-From the host that will run the daemon:
+From the host that will run the daemon, as the account that will run it. With
+the `.deb` that is `freesdn-agent`: use the command under
+[Linux (systemd)](#linux-systemd) instead.
 
 ```bash
 freesdn-agent register \
@@ -42,7 +47,9 @@ On success it:
    `~/.config/FreeSDN Agent/config.json` (Linux/macOS) or
    `%LOCALAPPDATA%\FreeSDN\FreeSDN Agent\config.json` (Windows).
 3. Saves the agent's API key to the OS keyring (Windows Credential
-   Manager / macOS Keychain / Linux Secret Service).
+   Manager / macOS Keychain / Linux Secret Service). A Linux server has no
+   keyring: there the key goes to `agent.key` next to `config.json`, mode 600,
+   readable by the agent's account only. The key is never printed.
 
 Verify with `freesdn-agent status`.
 
@@ -66,7 +73,9 @@ Heartbeat service started (every 30s)
 The schedule list comes from the backend's bootstrap-push on WS
 connect - it does NOT need to be in the local config.json. Any
 schedule created via the web UI or `freesdn-agent schedule add`
-arrives via the same channel and the scheduler hot-reloads.
+arrives via the same channel and the scheduler hot-reloads. The agent keeps
+the list, so its schedules also run after a restart while the server is away.
+Schedules in the agent's own `config.json` run beside them.
 
 When a schedule's cron matches, the agent runs the scan and pushes
 results to the control plane:
@@ -95,32 +104,26 @@ You can verify via the web UI:
 
 ### Linux (systemd)
 
-The service account needs its own running, unlocked Secret Service provider
-(such as GNOME Keyring) and D-Bus session. The package does not create or unlock
-that credential store. Provision it under `freesdn-agent` before registration,
-and arrange for it to be available again after boot. A desktop user's unlocked
-keyring does not grant the separate service account access.
+A server has no desktop keyring, so the agent keeps its key in a file:
+`/opt/freesdn-agent/config/FreeSDN Agent/agent.key`, mode 600, owned by the
+`freesdn-agent` account. Nothing to set up. The daemon refuses to start if the
+file belongs to another account or others can read it. If the service account
+does have a running, unlocked Secret Service (its `DBUS_SESSION_BUS_ADDRESS`
+passed to both the registration command and the service), the key goes there
+instead; a Secret Service that is present but locked is an error, never a reason
+to fall back to the file.
 
-Pass the provider's actual `DBUS_SESSION_BUS_ADDRESS` both to the registration
-command and to the service. For example, a provider configured to listen at
-`/opt/freesdn-agent/run/bus` uses
-`DBUS_SESSION_BUS_ADDRESS=unix:path=/opt/freesdn-agent/run/bus`. This is an example
-socket location, not a socket the package creates. A socket in another process's
-private `/tmp` is hidden by the unit's `PrivateTmp=true`.
-
-Create a service override with `sudo systemctl edit freesdn-agent`:
+If your CA is private, give registration and the service its certificate with
+`SSL_CERT_FILE`. For the service, create an override with
+`sudo systemctl edit freesdn-agent`:
 
 ```ini
 [Service]
-Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/opt/freesdn-agent/run/bus
+Environment=SSL_CERT_FILE=/opt/freesdn-agent/config/your-ca.crt
 ```
 
-Use the address of your provisioned provider. Keep its encrypted keyring and
-unlock material outside Git and outside the JSON agent configuration. If your
-CA is private, configure `SSL_CERT_FILE` for registration and the service too.
-
 ```bash
-# After successful registration, keyring verification and UI approval:
+# After successful registration, the status check below and UI approval:
 sudo systemctl daemon-reload
 sudo systemctl enable --now freesdn-agent.service
 sudo systemctl status freesdn-agent.service
@@ -141,15 +144,15 @@ will report "Agent not registered":
 
 ```bash
 sudo -u freesdn-agent env XDG_CONFIG_HOME=/opt/freesdn-agent/config \
-  DBUS_SESSION_BUS_ADDRESS=unix:path=/opt/freesdn-agent/run/bus \
   /opt/freesdn-agent/bin/freesdn-agent register \
     --server https://your-freesdn.com --site-id <site-uuid>
 ```
 
-Run `status` with the same user and environment and require `Stored in keyring`
-before starting the service. A registration warning about unavailable key
-storage means the daemon cannot authenticate yet; resolve the credential-store
-configuration first. The unit supplies `CAP_NET_RAW` as an ambient capability.
+Run `status` with the same user and environment and require `Stored in key file`
+(or `Stored in keyring`) before starting the service. If registration says it
+could not save the agent key, the daemon cannot authenticate: delete the agent in
+FreeSDN (Agents), fix the cause it names and register again. The unit supplies
+`CAP_NET_RAW` as an ambient capability.
 Do not apply `setcap` directly to the frozen one-file executable: that prevents
 its child process from validating its parent through `/proc` on Linux.
 
@@ -159,18 +162,31 @@ Register the daemon as a Windows service with [NSSM](https://nssm.cc).
 From an elevated PowerShell:
 
 ```powershell
-nssm install FreeSDN-Agent "C:\Path\To\freesdn-agent.exe" daemon
-nssm set FreeSDN-Agent AppStdout "C:\ProgramData\FreeSDN\agent.log"
-nssm set FreeSDN-Agent AppStderr "C:\ProgramData\FreeSDN\agent.log"
-nssm start FreeSDN-Agent
+nssm install FreeSDNAgent "C:\Path\To\freesdn-agent.exe" daemon
+nssm set FreeSDNAgent AppStdout "C:\ProgramData\FreeSDN\agent.log"
+nssm set FreeSDNAgent AppStderr "C:\ProgramData\FreeSDN\agent.log"
+nssm set FreeSDNAgent ObjectName .\<account> <password>
+nssm start FreeSDNAgent
 ```
 
-### macOS (launchd)
+`<account>` is the Windows account that ran `freesdn-agent register`. The settings
+and the agent key belong to that account; the account a service gets by default
+(LocalSystem) cannot read them, and the daemon then reports "Agent not registered".
+
+Use the name `FreeSDNAgent`: after an update the agent looks for the service by that
+name. A service installed as `FreeSDN-Agent`, as this guide said before, is found
+too. Leave NSSM's exit action at its default, `Restart`: the agent ends itself after
+an update, and NSSM starts the new version. `sc create` does not work for the agent,
+with or without that name: it is a console program, and Windows stops it with error
+1053.
+
+### macOS
+
+There is no service for macOS yet. Run the daemon as the account that registered the
+agent, whose login keychain has the agent key:
 
 ```bash
-# The .pkg ships the launchd plist; load and start it:
-sudo launchctl bootstrap system /Library/LaunchDaemons/com.freesdn.agent.plist
-sudo launchctl start com.freesdn.agent
+freesdn-agent daemon
 ```
 
 ## 4. Managing schedules
@@ -194,17 +210,18 @@ freesdn-agent schedule remove <schedule-uuid>
 
 Web UI: Site detail → Agent tab → Scheduled Scans → "New schedule".
 
-Cron format: standard 5-field (minute hour day month weekday). Minimum
+Cron format: standard 5-field (minute hour day month weekday), in UTC, whatever
+the time zone of the agent or the server: `0 2 * * *` fires at 02:00 UTC. Minimum
 fire interval is 5 minutes - sub-minute crons are loaded but skipped
 by the agent's safety check.
 
 ## 5. Common issues
 
-### "Agent key not found in keyring"
+### "Agent key not found in the keyring or the key file"
 
-The agent stored its key in the OS keyring during registration but a
-different user is now running the daemon (or the keyring backend
-changed). Re-register:
+A different account is running the daemon than the one that registered it (on
+Linux, registering with plain `sudo` writes to root's own config), or the
+keyring backend changed. Re-register as the account that runs the daemon:
 
 ```bash
 freesdn-agent unregister
@@ -213,11 +230,13 @@ freesdn-agent register --server ... --site-id ...
 
 ### Schedule loaded but never fires
 
+- The cron expression is read in UTC, not in local time.
 - Check that the cron expression matches more than once per 5 minutes
   in calendar terms (e.g. `* * * * *` fires too often and gets
   silently dropped).
-- The scheduler only ticks every 60 seconds - a one-off fire scheduled
-  for a past minute won't catch up.
+- A schedule whose time passed while the agent was stopped, or while the
+  machine slept for longer than five minutes, is not run later. The log
+  says which time was missed after a sleep.
 - Check `journalctl -u freesdn-agent.service` for "Schedule … fires
   too frequently" warnings.
 
@@ -247,7 +266,7 @@ the site.
 ```bash
 sudo systemctl disable --now freesdn-agent.service
 sudo rm /etc/systemd/system/freesdn-agent.service
-freesdn-agent unregister  # removes keyring entry + clears config
+freesdn-agent unregister  # removes the key (keyring or key file) + clears config
 ```
 
 Web UI: Agents page → row's "..." menu → Delete (soft-deletes the

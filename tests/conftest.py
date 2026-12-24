@@ -1,13 +1,24 @@
 """Test configuration and fixtures."""
 
+import os
 import sys
 from pathlib import Path
 
+import psutil  # noqa: F401  It looks at sys.platform once: before a test changes that.
 import pytest
 
 # Add src to path for imports
 src_path = Path(__file__).parent.parent / "src"
 sys.path.insert(0, str(src_path))
+
+
+@pytest.fixture
+def qt_app():
+    """The application a test of the window needs. Skips where Qt is not usable: PySide6
+    is an extra the CI does not install, and it needs the system's libraries."""
+    widgets = pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    return widgets.QApplication.instance() or widgets.QApplication([])
 
 
 @pytest.fixture

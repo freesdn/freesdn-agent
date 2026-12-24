@@ -7,6 +7,9 @@
 #   ./build_pkg.sh 0.4.0 dist/freesdn-agent
 #
 # Output: freesdn-agent-<version>-macos.pkg
+#
+# The program and a link to it, no service: a LaunchDaemon needs an account of its own, and
+# one that can read the agent key. No release publishes this package.
 # =============================================================================
 set -euo pipefail
 
@@ -32,37 +35,6 @@ mkdir -p "${BUILD_DIR}${INSTALL_DIR}"
 cp "$BINARY" "${BUILD_DIR}${INSTALL_DIR}/freesdn-agent"
 chmod 755 "${BUILD_DIR}${INSTALL_DIR}/freesdn-agent"
 
-# -- LaunchDaemon plist --
-mkdir -p "${BUILD_DIR}/Library/LaunchDaemons"
-cat > "${BUILD_DIR}/Library/LaunchDaemons/com.freesdn.agent.plist" << 'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
-  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.freesdn.agent</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/Applications/FreeSDN Agent/freesdn-agent</string>
-        <string>daemon</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>UserName</key>
-    <string>_freesdn</string>
-    <key>GroupName</key>
-    <string>_freesdn</string>
-    <key>StandardOutPath</key>
-    <string>/var/log/freesdn-agent/agent.log</string>
-    <key>StandardErrorPath</key>
-    <string>/var/log/freesdn-agent/agent.err</string>
-</dict>
-</plist>
-PLIST
-
 # -- Symlink in PATH --
 mkdir -p "${BUILD_DIR}/usr/local/bin"
 ln -sf "/Applications/FreeSDN Agent/freesdn-agent" "${BUILD_DIR}/usr/local/bin/freesdn-agent"
@@ -71,16 +43,16 @@ ln -sf "/Applications/FreeSDN Agent/freesdn-agent" "${BUILD_DIR}/usr/local/bin/f
 cat > "${SCRIPTS_DIR}/postinstall" << 'EOF'
 #!/bin/sh
 set -e
-mkdir -p /var/log/freesdn-agent
 echo ""
 echo "FreeSDN Agent installed."
 echo ""
 echo "Next steps:"
-echo "  1. Register:  sudo freesdn-agent register --server https://your-freesdn.com \\"
+echo "  1. Register:  freesdn-agent register --server https://your-freesdn.com \\"
 echo "                  --site-id <SITE-UUID>"
 echo "                (--site-id is required; the backend rejects a registration without it)"
 echo "  2. Approve the agent in FreeSDN UI → Agents"
-echo "  3. Start:     sudo launchctl load -w /Library/LaunchDaemons/com.freesdn.agent.plist"
+echo "  3. Start:     freesdn-agent daemon"
+echo "                (as the account that registered it: its keychain has the agent key)"
 echo ""
 EOF
 chmod 755 "${SCRIPTS_DIR}/postinstall"

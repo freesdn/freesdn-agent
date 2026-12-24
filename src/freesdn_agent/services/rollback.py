@@ -13,6 +13,9 @@ Marker format (JSON):
         "binary_path": "/opt/freesdn-agent/bin/freesdn-agent",
         "rollback_count": 0
     }
+The starts of the new binary add "first_boot_at" and, once the server took it, "signed_in",
+or "refused" when it turned the agent away before that, or "no_key" when the agent did not
+find its key for too long.
 """
 
 import hashlib
@@ -21,7 +24,7 @@ import logging
 import os
 import shutil
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -34,6 +37,21 @@ _ROLLBACK_WINDOW_SECONDS = 60
 
 # Maximum rollback attempts before refusing to start
 _MAX_ROLLBACK_ATTEMPTS = 3
+
+#: The keyring opens with the desktop, and the daemon starts before it, every ten seconds
+#: again. A build whose keyring never opens has had more starts than this, over a longer time.
+_EXCUSED_STARTS_WITHOUT_KEY = 3
+_EXCUSED_TIME_WITHOUT_KEY = timedelta(minutes=15)
+
+#: The starts without a key in a row: how many, and when the first one was.
+_WITHOUT_KEY = ("starts_without_key", "without_key_since")
+
+# What a rollback leaves behind for the updater: which build was taken back, and when. That
+# build is not installed again; any other one is. The server offers it at every check, and
+# an agent that cannot run it went down for it each time. A process that was killed, or a
+# machine that lost its power, within a minute of the update looks like a crash as well:
+# deleting the file lets the build in again.
+_REFUSED_NAME = ".freesdn-refused-update"
 
 
 def is_frozen() -> bool:
@@ -66,6 +84,74 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def refused_update_path() -> Path:
+    """Path to the note about the build that was rolled back."""
+    return _binary_path().parent / _REFUSED_NAME
+
+
+def _refuse_update(sha256: str) -> None:
+    """Remember the build a rollback took back (by its hash, the marker has no name for it)."""
+    path = refused_update_path()
+    data = {"sha256": sha256, "refused_at": datetime.now(UTC).isoformat()}
+    try:
+        path.write_text(json.dumps(data), encoding="utf-8")
+        if sys.platform != "win32":
+            path.chmod(0o600)
+    except OSError:
+        logger.warning("Could not note the refused update", exc_info=True)
+
+
+def is_refused_update(sha256: str) -> bool:
+    """Whether this is the build that was rolled back here."""
+    try:
+        data = json.loads(refused_update_path().read_text(encoding="utf-8"))
+        return bool(data["sha256"] == sha256)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def refusal_was_reported() -> bool:
+    """Whether the server knows of the build that was rolled back here."""
+    try:
+        return bool(json.loads(refused_update_path().read_text(encoding="utf-8"))["reported"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def note_refusal_reported() -> None:
+    """The server has the report of the build that was rolled back: once is enough."""
+    _add_to_note(refused_update_path(), "reported")
+
+
+def note_signed_in() -> None:
+    """The server took this build's key and site. From now on its refusal says something
+    about the agent, not about a new build that reads the wrong ones.
+
+    Without a first start in the marker this is still the old build: it signs in again
+    between putting the new one in place and its own end. A refusal from before is over: the
+    build is still here because the rollback failed, and the server takes it now."""
+    _add_to_note(
+        _marker_path(), "signed_in", only_with="first_boot_at", instead_of=("refused", "no_key")
+    )
+
+
+def _add_to_note(
+    path: Path, key: str, only_with: str | None = None, instead_of: tuple[str, ...] = ()
+) -> None:
+    """Set ``key`` in the note at ``path``, if there is one and it is not set yet."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not data.get(key) and (only_with is None or data.get(only_with)):
+            data[key] = True
+            for other in instead_of:
+                data.pop(other, None)
+            path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, TypeError, AttributeError):
+        logger.warning("Could not add %r to %s", key, path, exc_info=True)
 
 
 def write_rollback_marker(prev_version: str, prev_hash: str) -> None:
@@ -109,13 +195,67 @@ def clear_rollback_marker() -> None:
         logger.debug("Failed to clear rollback marker", exc_info=True)
 
 
+def end_was_no_crash(*, refused_by_server: bool = False, without_key: bool = False) -> None:
+    """The daemon ends now, and not because of its build: it was told to stop, its key store
+    was not ready, or the server refuses this agent. The next start is watched as if it were
+    the first.
+
+    A refusal is no crash only if this build has signed in before. One that never did may
+    read the wrong key or the wrong site, where the build before it read the right ones:
+    the next start takes it back, however long the server took to answer.
+
+    A key store that is not ready is no crash either, but the one that a build brings may be
+    broken. While it has not signed in, a start without a key is excused for so long, and so
+    many times in a row.
+
+    A start within a minute of the first one counted as a crash whatever had ended the
+    daemon: a service restarted by hand, or an agent that was deleted on the server, lost a
+    good update, which is then refused for good.
+    """
+    marker = _marker_path()
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        first_boot = datetime.fromisoformat(data["first_boot_at"])
+        if refused_by_server and not data.get("signed_in"):
+            logger.warning("This update has never signed in: the next start takes it back")
+            _add_to_note(marker, "refused")
+            return
+        now = datetime.now(UTC)
+        if without_key and not data.get("signed_in"):
+            starts = data.get("starts_without_key", 0) + 1
+            since = datetime.fromisoformat(data.get("without_key_since", data["first_boot_at"]))
+            since = min(since, first_boot)  # The clock may have been set back
+            if starts > _EXCUSED_STARTS_WITHOUT_KEY and now - since > _EXCUSED_TIME_WITHOUT_KEY:
+                logger.warning(
+                    "This update has found no key in %d starts since %s: it counts as a crash",
+                    starts,
+                    since,
+                )
+                _add_to_note(marker, "no_key")
+                return
+            data.update(zip(_WITHOUT_KEY, (starts, since.isoformat()), strict=True))
+            del data["first_boot_at"]
+        else:
+            for key in _WITHOUT_KEY:
+                data.pop(key, None)
+            # If it ran long enough, the next start does not take this for a crash.
+            if (now - first_boot).total_seconds() <= _ROLLBACK_WINDOW_SECONDS:
+                del data["first_boot_at"]
+        marker.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except (FileNotFoundError, KeyError):
+        return  # No update, or one that was not started yet
+    except (OSError, ValueError, TypeError, AttributeError):
+        logger.warning("Could not note that the daemon ended in order", exc_info=True)
+
+
 def check_rollback_needed() -> bool:
     """
     Check if a rollback is needed at daemon startup.
 
     Returns True if a rollback was performed. Returns False if:
       - No marker exists
-      - Marker is older than the rollback window (update is healthy)
+      - The update ran longer than the rollback window; it is healthy, and its marker goes,
+        only once it has signed in as well
       - Maximum rollback attempts exceeded (logs CRITICAL)
     """
     marker = _marker_path()
@@ -155,16 +295,7 @@ def check_rollback_needed() -> bool:
         # First start on the new binary. Nothing can be concluded yet: record
         # the boot and let it run. If it crashes and we are started again inside
         # the window, the branch below rolls back.
-        data["first_boot_at"] = datetime.now(UTC).isoformat()
-        try:
-            marker.write_text(json.dumps(data, indent=2), encoding="utf-8")
-            if sys.platform != "win32":
-                marker.chmod(0o600)
-        except OSError:
-            # Cannot record the boot -- fail SAFE by keeping the new binary
-            # rather than rolling back a healthy update.
-            logger.warning("Could not stamp first boot on rollback marker", exc_info=True)
-        logger.info("First start after update — monitoring for %ds", _ROLLBACK_WINDOW_SECONDS)
+        _watch_from_now(marker, data)
         return False
 
     try:
@@ -179,7 +310,9 @@ def check_rollback_needed() -> bool:
 
     elapsed = (datetime.now(UTC) - boot_time).total_seconds()
 
-    if elapsed > _ROLLBACK_WINDOW_SECONDS:
+    if data.get("refused") or data.get("no_key"):
+        pass  # The build before it could sign in: taken back, whenever that was
+    elif elapsed > _ROLLBACK_WINDOW_SECONDS and data.get("signed_in"):
         # Previous startup survived long enough — update is healthy
         logger.info(
             "Rollback marker found but the update has run %.0fs (> %ds) — OK, clearing",
@@ -187,6 +320,16 @@ def check_rollback_needed() -> bool:
             _ROLLBACK_WINDOW_SECONDS,
         )
         _safe_delete(marker)
+        return False
+    elif not 0 <= elapsed <= _ROLLBACK_WINDOW_SECONDS:
+        # No crash to be seen, and no proof that the build works either. It ran while the
+        # server was away: whether it reads the right key shows at its first sign-in, and
+        # without the marker nothing could take it back then. Or the clock was set back,
+        # and nobody knows how long it ran. It had its key: a start without one that was
+        # excused has no first start here.
+        for key in _WITHOUT_KEY:
+            data.pop(key, None)
+        _watch_from_now(marker, data)
         return False
 
     # Check rollback attempt counter
@@ -200,11 +343,14 @@ def check_rollback_needed() -> bool:
         _safe_delete(marker)
         return False
 
-    # Within the crash window — attempt rollback
+    # Within the crash window, refused by the server, or without its key: attempt rollback
     logger.warning(
-        "Rollback triggered! Daemon crashed within %ds of update "
-        "(elapsed=%.0fs, attempt=%d/%d)",
-        _ROLLBACK_WINDOW_SECONDS,
+        "Rollback triggered! %s (elapsed=%.0fs, attempt=%d/%d)",
+        "The server refused the agent at its first sign-in after the update"
+        if data.get("refused")
+        else "The agent has not found its key since the update"
+        if data.get("no_key")
+        else f"Daemon crashed within {_ROLLBACK_WINDOW_SECONDS}s of update",
         elapsed,
         rollback_count + 1,
         _MAX_ROLLBACK_ATTEMPTS,
@@ -218,6 +364,20 @@ def check_rollback_needed() -> bool:
         pass
 
     return _perform_rollback(data)
+
+
+def _watch_from_now(marker: Path, data: dict) -> None:
+    """Count this start as the update's first one."""
+    data["first_boot_at"] = datetime.now(UTC).isoformat()
+    try:
+        marker.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        if sys.platform != "win32":
+            marker.chmod(0o600)
+    except OSError:
+        # Cannot record the boot -- fail SAFE by keeping the new binary
+        # rather than rolling back a healthy update.
+        logger.warning("Could not stamp first boot on rollback marker", exc_info=True)
+    logger.info("First start after update, monitoring for %ds", _ROLLBACK_WINDOW_SECONDS)
 
 
 def _perform_rollback(marker_data: dict) -> bool:
@@ -269,10 +429,13 @@ def _perform_rollback(marker_data: dict) -> bool:
                         "continuing with the restore anyway",
                         exc_info=True,
                     )
-            os.replace(str(staged), str(binary))
+            bad_hash = _sha256_file(binary) if binary.exists() else ""
+            _put_in_place(staged, binary, failed)
         finally:
             _safe_delete(staged)
         _safe_delete(backup)
+        if bad_hash:
+            _refuse_update(bad_hash)
 
         # Verify hash if available
         expected_hash = marker_data.get("previous_binary_hash", "")
@@ -314,6 +477,24 @@ def _perform_rollback(marker_data: dict) -> bool:
         # Incrementing again on this path spent two of the three attempts per
         # failure, so the documented three-attempt budget was really two.
         return False
+
+
+def _put_in_place(staged: Path, binary: Path, aside: Path) -> None:
+    """Make ``staged`` the active binary, which is the image this process runs from.
+
+    Windows refuses to overwrite a running image, so there the rollback failed each time
+    and the bad update stayed. It does let the image be renamed, as the updater does when
+    it stages one; everywhere else one atomic replace never leaves the path empty.
+    """
+    if sys.platform == "win32" and binary.exists():
+        os.replace(str(binary), str(aside))
+        try:
+            os.replace(str(staged), str(binary))
+        except OSError:
+            os.replace(str(aside), str(binary))
+            raise
+        return
+    os.replace(str(staged), str(binary))
 
 
 def _safe_delete(path: Path) -> None:

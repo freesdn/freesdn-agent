@@ -136,6 +136,24 @@ def parse_cdp_tlvs(raw: bytes) -> dict[str, Any]:
     return result
 
 
+def with_lldp_names(neighbor: dict[str, Any]) -> dict[str, Any]:
+    """A CDP neighbour with the names of an LLDP one beside its own: a server before
+    27.01.0-beta.4 reads only those, and stored no CDP neighbour at all (E1136)."""
+    named = {
+        **neighbor,
+        # CDP has no chassis id; the device id, usually the host name, names a device.
+        "chassis_id": neighbor["device_id"],
+        "system_name": neighbor["device_id"][:255],
+        "system_description": neighbor.get("software_version"),
+        "mgmt_address": next(iter(neighbor.get("addresses") or []), None),
+        "vlan_id": neighbor.get("native_vlan"),
+        "capabilities": [
+            name for name, has in neighbor.get("capabilities", {}).items() if has is True
+        ],
+    }
+    return {name: value for name, value in named.items() if value not in (None, [])}
+
+
 class CDPListener(BaseListener):
     """Passive CDP frame listener using scapy raw sockets."""
 
@@ -145,7 +163,7 @@ class CDPListener(BaseListener):
     async def run(self) -> None:
         """Sniff CDP frames in a background thread."""
         try:
-            from scapy.all import Ether, sniff
+            from scapy.all import Dot3, Ether, sniff
         except ImportError:
             logger.warning("scapy not available — CDP listener disabled")
             return
@@ -159,8 +177,11 @@ class CDPListener(BaseListener):
             if not self._running:
                 return
             try:
-                if Ether in pkt:
-                    raw_payload = bytes(pkt[Ether].payload)
+                # CDP comes in 802.3 frames, with a length in the place of the type. scapy
+                # reads those as Dot3, so none of them was ever parsed (E1136).
+                frame = next((layer for layer in (Dot3, Ether) if layer in pkt), None)
+                if frame is not None:
+                    raw_payload = bytes(pkt[frame].payload)
                     if len(raw_payload) >= 12:
                         # Robust LLC/SNAP detection
                         if raw_payload[:8] == SNAP_HEADER:
@@ -173,7 +194,7 @@ class CDPListener(BaseListener):
                         if neighbor.get("device_id"):
                             payload = {
                                 "discovered_via": "CDP",
-                                "neighbor": neighbor,
+                                "neighbor": with_lldp_names(neighbor),
                                 "local_interface": iface,
                                 "timestamp": datetime.now(UTC).isoformat(),
                             }

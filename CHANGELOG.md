@@ -5,6 +5,223 @@ All notable changes to the FreeSDN Agent are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.6] - 2026-12-24
+
+An agent that stays online and says when something is wrong. It works with an older
+server, and a new server works with older agents.
+
+### Added
+
+- **An account with a second factor can register an agent and use the desktop app.**
+  Both ask for the code. The app does not keep the code: after a restart, click
+  Connect and enter a new one.
+
+### Fixed
+
+- **A busy syslog no longer takes the agent offline.** It passed on more lines than
+  the server takes from one agent, and its heartbeats waited behind them. It now stays
+  below the server's limit and sends heartbeats first. What it has to leave out is
+  counted: `freesdn-agent status` and the log show how much.
+- **An agent on another machine reaches a server that calls itself `localhost`.** A
+  server without a `PUBLIC_BASE_URL` gave the agent an address of the agent's own
+  machine. The agent now uses the address it registered at, also when it registered
+  with an earlier version. A `websocket_url` you set yourself, for a tunnel, still
+  comes first. An agent registered with an earlier version cannot tell whose address
+  it is, so it tries the one it was registered at first: register it again and then
+  set the tunnel's address. One registered at an `http://` address tries the tunnel's
+  first. Its update check, and a try while the tunnel is down, still take the key to the
+  `http://` address in clear: register such an agent again at an `https://` address.
+- **The agent's key does not go to its own machine first.** With such a `localhost`
+  address the agent sent its key to whatever listened there, at every connection. It
+  now does that only for an address you set yourself, for an agent that an earlier
+  version registered at an `http://` address, or after a start for as long as the server
+  cannot be reached. It also waits at most 30 seconds for the answer to its login; a
+  program that took the key and said nothing kept it from connecting for good.
+- **A listener that fails is started again.** A network link that went down for a
+  moment ended the LLDP, CDP, DHCP, syslog or SNMP trap listener until the next start
+  of the agent. It is now tried again, after 5 seconds at first and at least every 5
+  minutes. `freesdn-agent status` names a listener that does not run, and why, and
+  the server is told too.
+- **A new version is tried before it replaces the old one.** One that does not start
+  on this machine is refused, and the agent goes on with the version it has. The
+  server is told why, and the agent tries that version again once a day. Where a rule
+  of the system lets the agent start only under its own name, the new version is tried
+  in that place, and the agent puts the old one back when it does not start there.
+- **Answers to commands go before log lines.** Behind a busy syslog an answer could
+  come too late, and the server had given the command up.
+- **Neighbours are found over CDP, and shown with their address.** No CDP neighbour
+  ever reached the server. The management address and the kind of a neighbour were
+  lost, and one with an IPv6 address made the server refuse all the others. Of
+  several management addresses an IPv4 one is shown first, and never a MAC address.
+- **The desktop app says when it has no connection.** It went on showing "Connected"
+  and the last lists. It now shows the reason, and says when a list is not up to date.
+- **"Test Connection" tests the server.** It also succeeded when only the web page
+  answered.
+- **The app says when neighbours of a full scan could not be stored.**
+- **Schedules in the agent's own config run beside those of the server.** They ended
+  at the first connection. The server's schedules now also run after a restart while
+  the server is away.
+- **No scheduled scan is lost between two minutes.** The scheduler could step over
+  the minute of a schedule. When the machine slept for longer than five minutes, the
+  log says which time was missed.
+- **Stopping the service lets it finish.** A stop during a scan could lose what
+  waited for the server, and leave the scan running. What the scan found until then
+  is sent, with the word that it was stopped, before the connection is closed.
+- **An update task that was refused fails and says why.** It read as completed.
+- **A release that is refused is not downloaded first.** An agent without a pinned
+  key loaded the whole file at every check.
+- **A pre-release is older than its version.** An agent on 1.0.6-beta.2 did not take
+  1.0.6.
+
+## [1.0.5] - 2026-12-24
+
+Not published on its own: these changes reach you with 1.0.6.
+
+Scans that find what is there, and updates that take effect. In 1.0.4 a scan of
+a network often looked at a few addresses only, lost most of what it had found
+on the way to the server, and reported nothing at all once it had run for ten
+minutes. The Debian package and the Windows service could not finish an
+automatic update. Read Upgrading first: the step from 1.0.4 may need one restart
+by hand.
+
+### Security
+
+- **Registering needs https.** `register` sent your login and received the
+  agent's key over `http://` too, and trusted the update key in such an answer.
+  It now refuses `http://` unless you pass `--allow-http`, and then takes no
+  update key from the answer. `--release-key-sha256` pins the key you give it.
+- **A stable agent installs stable releases only.** It also took a signed
+  pre-release. FreeSDN offers its agents no pre-releases, so an agent on the beta
+  channel gets the stable releases too.
+- **A server address with a user name or a password in it is refused.** It was
+  saved in the config file, which other users of the machine could read, and
+  written to the logs.
+- **What a device sends is cleaned before it is stored, sent or logged.** A
+  device could put control characters into its banner or its name.
+- Addresses that a scanned device or a request from the server names are checked
+  before the agent opens them, so neither can lead it to the machine it runs on
+  or to a cloud metadata service.
+
+### Fixed
+
+- **A scan covers the network you name.** Port, web, banner, SNMP and NetBIOS
+  scans took `192.168.1.0/24` as one address or read only a part of it.
+  Networks, ranges, lists and excluded addresses now work in every scanner, with
+  at most 65,536 addresses for each target.
+- **Seven scanners return devices again.** The ONVIF, SADP, RTSP, SIP, mDNS, SSDP
+  and DNS scanners of 1.0.0 to 1.0.4 returned no device at all, whatever answered
+  them. Each result failed inside the agent, and most of them left no trace
+  outside its debug log.
+- **What a scan finds arrives.** Open ports, page titles, server names and
+  service details were lost on the way to the server, and a host came back once
+  for each scanner. There is now one entry for each host, with everything that
+  is known about it. Two devices that share an address stay two.
+- **A long scan is not lost.** The agent ended a scan after ten minutes and
+  reported nothing. The limit is now 30 minutes, and what was found by then is
+  sent, with the reason why the scan ended. FreeSDN gives agents up to 1.0.4 a
+  quick scan when you ask for a full one, because of this limit.
+- **Hosts, MAC addresses and names that were missed.** The ping scan depended on
+  the language of the system and on the `arp` command, which many servers do not
+  have. NetBIOS names were read from the wrong place in the answer.
+- **A result is not lost while the server is away.** Results of scans and
+  commands wait in a file next to the agent's key, also over a restart, until
+  the server confirms that it has them. Log lines and traps no longer push them
+  out.
+- **Schedules do what they show.** The agent answers with the schedules it could
+  not load and why, and each run stays with its schedule when you rename it. The
+  times of a schedule are UTC, and the documentation now says so.
+- **A scan type the agent does not know is an error.** It ran a quick scan
+  without a word. "deep" is the same as "full".
+- **An update of the Debian package takes effect.** The service may not restart
+  itself, so the new version was put in place and the old one went on running.
+  Installing a new `.deb` also left the service stopped and disabled.
+- **An update of the Windows service takes effect.** Under NSSM the helper that
+  should start the service again was ended together with it. The guides also
+  gave the service another name than the updater looked for; both are now found.
+- **A version that does not run is taken back once, on Windows too.** Windows
+  refused to replace the running program, and on every system the next check
+  installed the same broken version again. It is now refused until the server
+  offers another one, and the server is told. The log names the file to delete
+  if you want to try it again. This holds for the updates that 1.0.5 and later
+  versions install; for the step from 1.0.4 see Upgrading.
+- **Only a crash takes an update back.** Stopping or restarting the service
+  within a minute of an update did too, and so did a keyring that was not open
+  yet when the service started. A new version that the server refuses from its
+  first sign-in on is still taken back, because it may read the wrong key. This
+  also holds when the server was away for a while after the update. So is one
+  that has never signed in and finds no key for 15 minutes, in four starts in a
+  row or more.
+- **`freesdn-agent adopt all` leaves out what is a device already** and says why.
+  It counted such a host as a failure. It also leaves out a host that may be a
+  known device at a new address, because only you can tell.
+- **The desktop app asks you about such a host.** When you adopt a single host
+  that may be a device you already have, you say whether it is that device, which
+  then gets the host's addresses, or another one. When you adopt several hosts at
+  once, it is left out and the table shows why.
+- **The config file is written in one step**, so a full disk or a power cut does
+  not leave half of one. The desktop app keeps the settings of the daemon.
+- **The syslog and SNMP trap listeners need no root** when the port you choose
+  does not. The agent asked for root before it tried.
+- **The desktop app stays signed in.** It signs in again when its session ends,
+  offers a refused password only once, so it cannot lock your account, and keeps
+  the login when the server has an error.
+- **The desktop app shows everything and does not stop.** It read only the first
+  page of sites, devices and controllers. It now reads all of them, and up to
+  5,000 discovered hosts, in the background. The tray icon shows the connection.
+  A full scan no longer ends in the crash window.
+- **The Linux daemon runs on a server.** The agent kept its key only in a
+  desktop keyring (Secret Service), which a server and the `.deb`'s service
+  account do not have: `register` printed the key on the terminal and the daemon
+  then refused to start on every headless install. Without any keyring it now
+  keeps the key in `agent.key` next to `config.json`, mode 600, readable by the
+  agent's account only, and refuses a key file others can read. A keyring that
+  exists but is locked is still an error. The key is never printed, and a daemon
+  without its key exits with one clear line instead of a traceback.
+- **A server scan runs on the target's own network, once.** With explicit
+  targets the agent ran every scanner once per interface, Docker bridges
+  included, so a /24 was swept four times on the lab host and every host came
+  back four times (36 results for 9 addresses); without targets it would have
+  swept each Docker network's /16. Explicit targets now pick the interface that
+  holds them (or one routed run), and a scan without targets leaves container
+  and VPN adapters out.
+- **Scans asked for while another runs are queued, not dropped.** A second scan
+  used to be refused and reported as finished with no devices found.
+- **The agent follows a redirect from its server only on the server's origin.**
+  Its login (whose password a 307 or 308 sends again), its API calls (its token)
+  and its websocket (its agent key) followed a redirect to any host. A redirect
+  is now followed only on the same scheme, host and port, or from HTTP to HTTPS
+  on the same host; any other fails with a clear error.
+- **A scan reads only the device it scans.** The HTTP service scanner followed a
+  device's redirect to any address (a cloud metadata service, another host's
+  admin page) and sent what it read to the server; it now follows a redirect
+  only on the device's own address. The SSDP scanner fetched whatever
+  description URL a device announced; it now fetches it only from the address
+  that answered, by address, and follows no redirect.
+
+### Changed
+
+- **The macOS package installs the program only.** The service it set up could
+  not read the agent's key. Start the daemon from the account that registered.
+- Scans take longer, because they now cover what you ask for. A port scan of a
+  /24 takes minutes.
+
+### Upgrading
+
+- **Debian package:** install the new `.deb` by hand. It restarts a registered
+  agent. If you let 1.0.4 update itself, it goes on running until the service is
+  restarted: `sudo systemctl restart freesdn-agent`.
+- **Windows service:** look at the service after the update and start it if it
+  is stopped, because 1.0.4 still does this update in its own way. A service
+  that you named `FreeSDN-Agent` needs one restart by hand. From this version on
+  it restarts itself.
+- **Windows and macOS:** run the daemon under the account that registered the
+  agent. Another account cannot read its key.
+- **If 1.0.5 does not run on a machine,** the agent goes back to 1.0.4, and 1.0.4
+  installs 1.0.5 again at its next check, about every 50 minutes. To end this, set
+  `auto_update_enabled` to `false` under `daemon` in the agent's `config.json` and
+  restart the agent. Set it back to `true` once a later version is out.
+- To register a machine again at a server without https, add `--allow-http`.
+
 ## [1.0.4] - 2026-11-11
 
 Security and reliability. 1.0.3's own weekly check has failed since October on

@@ -21,6 +21,7 @@ This is cross-platform — no fcntl, no win32 calls, just a PID file
 from __future__ import annotations
 
 import logging
+import ntpath
 import os
 import sys
 from collections.abc import Iterator
@@ -46,22 +47,9 @@ def _pid_alive(pid: int) -> bool:
     """Return True if a process with this PID still exists."""
     if pid <= 0:
         return False
-    try:
-        # POSIX: signal 0 is a no-op that errors when the target is gone.
-        os.kill(pid, 0)
-        return True
-    except AttributeError:
-        pass  # Windows — fall through to the tasklist probe
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        # Process exists but is owned by another user — still "alive"
-        # from our perspective, conservative answer.
-        return True
-    except OSError:
-        return False
 
-    # Windows path
+    # Windows first: there os.kill(pid, 0) is no question but a Ctrl+C, and it fails for
+    # a program with a window, so a running agent counted as gone.
     if sys.platform == "win32":
         try:
             import ctypes
@@ -78,13 +66,32 @@ def _pid_alive(pid: int) -> bool:
                 ok = ctypes.windll.kernel32.GetExitCodeProcess(
                     handle, ctypes.byref(exit_code),
                 )
-                return bool(ok) and exit_code.value == STILL_ACTIVE
+                if not ok or exit_code.value != STILL_ACTIVE:
+                    return False
+                # Windows gives a number out again soon. After a crash or a power cut the
+                # lock can name another program, which must not keep the agent closed.
+                name = ctypes.create_unicode_buffer(32768)
+                size = ctypes.c_ulong(len(name))
+                ok = ctypes.windll.kernel32.QueryFullProcessImageNameW(
+                    handle, 0, name, ctypes.byref(size),
+                )
+                ours = ntpath.basename(sys.executable).lower()
+                return bool(ok) and ntpath.basename(name.value).lower() == ours
             finally:
                 ctypes.windll.kernel32.CloseHandle(handle)
         except Exception:
             logger.debug("Windows PID probe failed", exc_info=True)
             return False
-    return False
+
+    try:
+        # POSIX: signal 0 is a no-op that errors when the target is gone.
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        # The process exists and belongs to another user: it runs.
+        return True
+    except OSError:
+        return False
 
 
 class SingleInstanceLock:

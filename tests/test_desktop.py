@@ -11,7 +11,10 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+
+import pytest
 
 # ---------------------------------------------------------------------------
 # Crash handler
@@ -128,3 +131,76 @@ class TestSingleInstanceLock:
         ):
             lock = SingleInstanceLock(path=lock_path)
             assert lock.acquire() is False
+
+
+# ---------------------------------------------------------------------------
+# Is the process in the lock file still the agent? (Windows)
+# ---------------------------------------------------------------------------
+
+
+class TestWindowsProcessCheck:
+    """E372: on Windows ``os.kill(pid, 0)`` fails for a running agent, so the lock always
+    looked left behind and a second window opened."""
+
+    OURS = r"C:\Program Files\FreeSDN Agent\FreeSDN-Agent.exe"
+
+    @pytest.fixture
+    def windows(self, monkeypatch):
+        """A Windows whose processes are ``{pid: (image, exit code)}``; 259 is running."""
+        import ctypes
+
+        from freesdn_agent.desktop import single_instance
+
+        processes: dict[int, tuple[str, int]] = {}
+
+        class Kernel32:
+            closed: list[int] = []
+
+            def OpenProcess(self, _access, _inherit, pid):
+                return pid if pid in processes else 0
+
+            def GetExitCodeProcess(self, handle, code):
+                code._obj.value = processes[handle][1]
+                return 1
+
+            def QueryFullProcessImageNameW(self, handle, _flags, name, size):
+                name.value = processes[handle][0]
+                size._obj.value = len(name.value)
+                return 1
+
+            def CloseHandle(self, handle):
+                self.closed.append(handle)
+                return 1
+
+        def kill(pid, _signal):
+            raise OSError(22, "The parameter is incorrect", None, 87)
+
+        windll = SimpleNamespace(kernel32=Kernel32())
+        monkeypatch.setattr(ctypes, "windll", windll, raising=False)
+        monkeypatch.setattr(single_instance.os, "kill", kill)
+        monkeypatch.setattr(single_instance.sys, "platform", "win32")
+        monkeypatch.setattr(single_instance.sys, "executable", self.OURS)
+        return processes
+
+    @pytest.mark.parametrize(
+        ("process", "opens"),
+        [
+            ((OURS, 259), False),
+            ((OURS.replace("Program Files", "Tools").upper(), 259), False),
+            ((OURS, 1), True),
+            (None, True),
+            # After a power cut Windows can give the number to any other program.
+            ((r"C:\Windows\System32\svchost.exe", 259), True),
+        ],
+        ids=["running", "running from elsewhere", "ended", "gone", "another program"],
+    )
+    def test_a_second_window_opens_only_when_the_first_is_gone(
+        self, windows, tmp_path: Path, process, opens
+    ) -> None:
+        from freesdn_agent.desktop import SingleInstanceLock
+
+        lock_path = tmp_path / "app.lock"
+        lock_path.write_text("4711", encoding="utf-8")
+        if process:
+            windows[4711] = process
+        assert SingleInstanceLock(path=lock_path).acquire() is opens

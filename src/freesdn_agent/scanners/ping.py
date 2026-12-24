@@ -16,6 +16,7 @@ from datetime import datetime
 
 from freesdn_agent.scanners.base import BaseScanner, DeviceType, ScanProgress, ScanResult
 from freesdn_agent.services.oui_lookup import lookup_vendor
+from freesdn_agent.utils.targets import Targets
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,10 @@ class PingScanner(BaseScanner):
     SCANNER_NAME = "ping"
     DISPLAY_NAME = "ICMP Ping"
     REQUIRES_ROOT = False
+
+    #: The Linux kernel's own ARP table. The ``arp`` command is not installed by default
+    #: on current distributions, and without it no scan knew a single MAC (E352).
+    ARP_TABLE = "/proc/net/arp"
 
     def __init__(
         self,
@@ -129,28 +134,20 @@ class PingScanner(BaseScanner):
                 # Linux/Mac: -c count, -W timeout in seconds
                 cmd = ["ping", "-c", "1", "-W", str(int(self.timeout)), ip]
 
-            # Run ping
+            # Run ping. Its output is read as bytes: Windows writes it in the console's
+            # code page and in the system's language, and decoding that as the ANSI code
+            # page failed on a German system for every host (E353).
             result = subprocess.run(
                 cmd,
                 capture_output=True,
                 timeout=self.timeout + 2,
-                text=True,
             )
 
-            # Check for actual response (not just return code)
-            # Windows returns 0 even on timeout sometimes, check output
-            stdout = result.stdout.lower()
-
-            # Check for success indicators
-            is_alive = False
-            if result.returncode == 0:
-                # Verify actual response in output
-                if self._is_windows:
-                    # Windows: look for "TTL=" which indicates actual response
-                    is_alive = "ttl=" in stdout and "request timed out" not in stdout
-                else:
-                    # Linux: look for "bytes from" or time response
-                    is_alive = "bytes from" in stdout or "time=" in stdout
+            # An exit code of 0 is an answer on Linux and macOS, in any language. Windows
+            # also returns it for "destination host unreachable", which has no TTL.
+            is_alive = result.returncode == 0 and (
+                not self._is_windows or b"ttl=" in result.stdout.lower()
+            )
 
             if is_alive:
                 # Host is alive - try to get more info
@@ -230,16 +227,19 @@ class PingScanner(BaseScanner):
 
     def _get_mac_from_arp(self, ip: str) -> str | None:
         """Try to get MAC address from ARP cache."""
+        if not self._is_windows:
+            mac = self._mac_from_arp_table(ip)
+            if mac:
+                return mac
         try:
             if self._is_windows:
                 result = subprocess.run(
                     ["arp", "-a", ip],
                     capture_output=True,
-                    text=True,
                     timeout=2,
                 )
                 # Parse Windows arp output
-                for line in result.stdout.split("\n"):
+                for line in result.stdout.decode("ascii", errors="ignore").split("\n"):
                     if ip in line:
                         parts = line.split()
                         for part in parts:
@@ -250,11 +250,10 @@ class PingScanner(BaseScanner):
                 result = subprocess.run(
                     ["arp", "-n", ip],
                     capture_output=True,
-                    text=True,
                     timeout=2,
                 )
                 # Parse Linux arp output
-                for line in result.stdout.split("\n"):
+                for line in result.stdout.decode("ascii", errors="ignore").split("\n"):
                     if ip in line:
                         parts = line.split()
                         for part in parts:
@@ -265,42 +264,23 @@ class PingScanner(BaseScanner):
 
         return None
 
-    def _parse_target(self, target: str) -> list[str]:
-        """
-        Parse target string into list of IP addresses.
-
-        Supports:
-        - CIDR notation: 192.168.1.0/24
-        - Range notation: 192.168.1.1-192.168.1.254
-        - Single IP: 192.168.1.1
-        """
-        ip_list = []
-
+    def _mac_from_arp_table(self, ip: str) -> str | None:
+        """The MAC address the Linux kernel holds for ``ip``."""
         try:
-            if "/" in target:
-                # CIDR notation
-                network = ipaddress.ip_network(target, strict=False)
-                ip_list = [str(ip) for ip in network.hosts()]
-            elif "-" in target:
-                # Range notation
-                start_ip, end_ip = target.split("-")
-                start = ipaddress.ip_address(start_ip.strip())
-                end = ipaddress.ip_address(end_ip.strip())
+            with open(self.ARP_TABLE, encoding="ascii", errors="ignore") as table:
+                for line in table:
+                    # Address, hardware type, flags, hardware address, mask, device
+                    parts = line.split()
+                    if len(parts) > 3 and parts[0] == ip and parts[3] != "00:00:00:00:00:00":
+                        return parts[3].upper()
+        except OSError:
+            pass
+        return None
 
-                current = start
-                while current <= end:
-                    ip_list.append(str(current))
-                    current = ipaddress.ip_address(int(current) + 1)
-            else:
-                # Single IP or interface name - try as IP first
-                try:
-                    ip = ipaddress.ip_address(target)
-                    ip_list = [str(ip)]
-                except ValueError:
-                    # Not an IP, might be interface - skip
-                    pass
-
-        except Exception as e:
+    def _parse_target(self, target: str) -> list[str]:
+        """The addresses ``target`` names (see :mod:`freesdn_agent.utils.targets`)."""
+        try:
+            return [str(ipaddress.ip_address(host)) for host in Targets([target]).hosts()]
+        except ValueError as e:
             logger.error(f"Failed to parse target '{target}': {e}")
-
-        return ip_list
+            return []

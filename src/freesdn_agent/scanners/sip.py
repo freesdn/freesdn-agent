@@ -199,21 +199,14 @@ class SIPScanner:
         Yields:
             ScanResult for each discovered device
         """
-        import ipaddress
-        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from concurrent.futures import ThreadPoolExecutor
 
-        from freesdn_agent.scanners.base import DeviceType, ScanResult
+        from freesdn_agent.scanners.base import DeviceType, ScanResult, probe_each
+        from freesdn_agent.utils.targets import Targets
 
         self.reset()
 
-        # Collect all IPs to scan
-        all_ips = []
-        for target in targets:
-            try:
-                net = ipaddress.ip_network(target, strict=False)
-                all_ips.extend([str(ip) for ip in net.hosts()])
-            except Exception:
-                all_ips.append(target)
+        all_ips = Targets(targets).hosts()
 
         logger.info(f"Starting SIP scan on {len(all_ips)} hosts")
 
@@ -228,9 +221,9 @@ class SIPScanner:
             return None
 
         with ThreadPoolExecutor(max_workers=self.concurrency) as executor:
-            future_to_ip = {executor.submit(scan_host, ip): ip for ip in all_ips}
-
-            for future in as_completed(future_to_ip):
+            for _item, future in probe_each(
+                executor, scan_host, ((ip,) for ip in all_ips), self.concurrency * 2
+            ):
                 if self.is_cancelled:
                     break
 
@@ -243,10 +236,18 @@ class SIPScanner:
                             mac_address=None,
                             hostname="",
                             vendor=result.get('vendor'),
-                            device_type=DeviceType.VOIP,
-                            open_ports=[result.get('port', 5060)],
-                            services={"sip": result.get('user_agent', '')},
-                            raw_data={"sip": result},
+                            model=result.get('model') or None,
+                            # A phone is one, a PBX or a video system is not known here.
+                            device_type=DeviceType.__members__.get(
+                                result["device_type"], DeviceType.UNKNOWN
+                            ),
+                            discovered_by=self.protocol,
+                            open_ports=result["ports"],
+                            services={
+                                "sip": result["sip_info"]["user_agent"]
+                                or result["sip_info"]["server"]
+                            },
+                            extra={"sip": result},
                         )
                 except Exception as e:
                     logger.debug(f"SIP scan error: {e}")

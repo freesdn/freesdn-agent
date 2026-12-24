@@ -120,6 +120,10 @@ class HeartbeatService:
             capabilities = compute_capabilities(self._version)
         except Exception:
             capabilities = {}
+        listeners = getattr(self._daemon, "_listener_manager", None)
+        if capabilities and listeners is not None and listeners.down:
+            # For the agent's page: it is online, and hears nothing (E1199).
+            capabilities["listeners_down"] = listeners.down
 
         return {
             "cpu_percent": cpu,

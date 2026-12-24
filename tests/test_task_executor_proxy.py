@@ -100,7 +100,14 @@ class _Target:
 
 
 @pytest.fixture
-async def target():
+async def target(monkeypatch):
+    # The stand-in listens on loopback, which proxy_http refuses (N3,
+    # utils/address_check.py, tests/test_proxy_http_checks_addresses.py); these
+    # tests are about redirects and bounds, so here loopback stands for the LAN.
+    from freesdn_agent.utils import address_check
+
+    real = address_check.refused_address
+    monkeypatch.setattr(address_check, "refused_address", lambda a: a != "127.0.0.1" and real(a))
     t = await _Target().start()
     try:
         yield t

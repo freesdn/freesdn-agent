@@ -227,9 +227,9 @@ class MDNSScanner:
                                     hostname=device.get("hostname", service.hostname),
                                     vendor=device.get("vendor"),
                                     device_type=DeviceType.UNKNOWN,
-                                    open_ports=[],
-                                    services={},
-                                    raw_data={"mdns": device},
+                                    discovered_by=self.protocol,
+                                    mdns_services=[s for s in device["services"] if s],
+                                    extra={"mdns": device},
                                 )
 
                 except TimeoutError:
@@ -310,7 +310,6 @@ class MDNSScanner:
                     break
 
                 rdata = data[offset:offset+rdlength]
-                offset += rdlength
 
                 records.append({
                     "name": name,
@@ -318,7 +317,10 @@ class MDNSScanner:
                     "class": rclass,
                     "ttl": ttl,
                     "data": rdata,
+                    # A name in it may point back into the message: read there.
+                    "offset": offset,
                 })
+                offset += rdlength
 
             # Extract service information from records
             service_info = self._extract_service_info(records, data, source_ip)
@@ -390,7 +392,7 @@ class MDNSScanner:
                     ip_address = socket.inet_ntoa(rdata)
 
             elif rtype == 12:  # PTR record
-                service_name, _ = self._read_name(data, 12 + len(name.encode()) + 6)
+                service_name, _ = self._read_name(data, record["offset"])
                 service_type = name
 
             elif rtype == 16:  # TXT record
@@ -399,7 +401,7 @@ class MDNSScanner:
             elif rtype == 33:  # SRV record
                 if len(rdata) >= 6:
                     priority, weight, port = struct.unpack(">HHH", rdata[:6])
-                    hostname, _ = self._read_name(rdata, 6)
+                    hostname, _ = self._read_name(data, record["offset"] + 6)
 
         # Build service name from available info
         if not service_name:

@@ -8,7 +8,7 @@ IP addresses.
 
 import logging
 import socket
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -53,30 +53,19 @@ class DNSScanner:
         Yields:
             ScanResult for each resolved hostname
         """
-        import ipaddress
-
-        from freesdn_agent.scanners.base import DeviceType, ScanResult
+        from freesdn_agent.scanners.base import DeviceType, ScanResult, probe_each
+        from freesdn_agent.utils.targets import Targets
 
         self.reset()
 
-        # Collect all IPs to scan
-        all_ips = []
-        for target in targets:
-            try:
-                net = ipaddress.ip_network(target, strict=False)
-                all_ips.extend([str(ip) for ip in net.hosts()])
-            except Exception:
-                all_ips.append(target)
+        all_ips = Targets(targets).hosts()
 
         logger.info(f"Starting DNS reverse lookup scan on {len(all_ips)} hosts")
 
         with ThreadPoolExecutor(max_workers=self.concurrency) as executor:
-            future_to_ip = {
-                executor.submit(self._resolve_hostname, ip): ip
-                for ip in all_ips
-            }
-
-            for future in as_completed(future_to_ip):
+            for _item, future in probe_each(
+                executor, self._resolve_hostname, ((ip,) for ip in all_ips), self.concurrency * 2
+            ):
                 if self.is_cancelled:
                     break
 
@@ -90,9 +79,8 @@ class DNSScanner:
                             hostname=result['hostname'],
                             vendor=None,
                             device_type=DeviceType.UNKNOWN,
-                            open_ports=[],
-                            services={},
-                            raw_data={"dns": result},
+                            discovered_by=self.protocol,
+                            extra={"dns": result},
                         )
                 except Exception as e:
                     logger.debug(f"DNS lookup error: {e}")

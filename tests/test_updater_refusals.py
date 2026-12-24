@@ -20,6 +20,7 @@ import types
 import pytest
 
 from freesdn_agent.services import updater as updater_mod
+from freesdn_agent.services.task_executor import TaskExecutor
 from freesdn_agent.services.updater import UpdaterService
 
 
@@ -261,6 +262,97 @@ async def test_a_checksum_mismatch_is_refused(monkeypatch):
     _forbid(monkeypatch, svc, "_stage_binary")
 
     assert await svc._do_check_and_apply() is False
+
+
+@pytest.mark.parametrize(
+    ("signature", "manifest", "accepted", "why"),
+    [
+        (None, None, None, "unsigned_release"),
+        ("sig", {"v": 1}, (False, "digest_mismatch"), "manifest_digest_mismatch"),
+        ("sig", {"v": 1}, (True, ""), "its signature could not be verified"),
+    ],
+)
+async def test_what_can_be_refused_unseen_is_not_downloaded(
+    monkeypatch, signature, manifest, accepted, why
+):
+    """E1143. Old: the whole release was downloaded first, at every check, for ever."""
+    svc = _service()
+    _mock_check(
+        monkeypatch,
+        {
+            "update_available": True,
+            "latest_version": "2.0.0",
+            "download_url": "/dl/a",
+            "checksum_sha256": "bb" * 32,
+            "signature": signature,
+            "manifest": manifest,
+        },
+    )
+    monkeypatch.setattr(svc, "_report_update_status", _async_return(None))
+    monkeypatch.setattr(svc, "_manifest_is_acceptable", lambda *_a: accepted)
+    monkeypatch.setattr(svc, "_verify_manifest_signature", _async_return(False))
+    _forbid(monkeypatch, svc, "_download", "_stage_binary")
+
+    assert await svc.check_and_apply() is False
+    assert why in svc.refusal
+
+
+async def test_an_update_task_that_was_refused_fails_with_the_reason(monkeypatch):
+    """E1140. Old: ``{"update_applied": False}``, which the server took for a completed
+    task. One that found nothing to install is completed, also after a refusal."""
+    svc = _service()
+    executor = TaskExecutor(
+        ws_client=None, scan_manager=None, daemon=types.SimpleNamespace(_updater=svc)
+    )
+    offer = {"update_available": True, "latest_version": "2.0.0", "download_url": "/dl/a"}
+    _mock_check(monkeypatch, offer)
+    answer = await executor._handle_update_agent({}, "cmd")
+    assert answer == {"update_applied": False, "error": "the server gave no checksum"}
+
+    _mock_check(monkeypatch, {"update_available": False})
+    assert await executor._handle_update_agent({}, "cmd") == {"update_applied": False}
+
+
+async def test_a_build_that_failed_here_waits_a_day(monkeypatch):
+    """Old: it was downloaded, tried and reported again at every check, and the server was
+    told ``staging_failed`` and not why."""
+    svc = _service(auto_update_require_signature=False)
+    downloads, told = [], []
+    offer = {"update_available": True, "latest_version": "2.0.0", "download_url": "/dl/a"}
+
+    async def download(url):
+        downloads.append(url)
+        return b"build"
+
+    async def report(_version, success, detail, **_kw):
+        told.append((success, detail))
+
+    def stage(_data, _version):
+        svc._not_staged = "it does not start on this machine: code 1: GLIBC_2.99 not found"
+        return False
+
+    def offered(build: bytes) -> None:
+        digest = updater_mod.hashlib.sha256(build).hexdigest()
+        _mock_check(monkeypatch, {**offer, "checksum_sha256": digest.upper()})
+
+    monkeypatch.setattr(svc, "_download", download)
+    monkeypatch.setattr(svc, "_report_update_status", report)
+    monkeypatch.setattr(svc, "_stage_binary", stage)
+
+    offered(b"build")
+    for _check in range(3):
+        assert await svc.check_and_apply() is False
+        assert "GLIBC_2.99" in svc.refusal
+    assert len(downloads) == 1
+    assert told == [(False, svc._not_staged)]
+
+    svc._failed_at -= 24 * 3600
+    await svc.check_and_apply()
+    assert len(downloads) == 2, "a machine that was repaired must take it"
+
+    offered(b"another build")
+    await svc.check_and_apply()
+    assert len(downloads) == 3, "another build is not the one that failed"
 
 
 async def test_no_update_available_does_nothing(monkeypatch):

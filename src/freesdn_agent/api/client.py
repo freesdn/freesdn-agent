@@ -5,6 +5,7 @@ Handles REST API communication with FreeSDN server.
 """
 
 import logging
+import threading
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -15,12 +16,156 @@ from freesdn_agent.core.exceptions import AuthenticationError, ConnectionError
 
 logger = logging.getLogger(__name__)
 
+#: How long the window's client waits before it signs in again by itself after the server
+#: refused the login though the password may be right: a second factor (400), a locked
+#: account (423), too many logins (429). The window asks for something every minute, and
+#: 20 refused logins in five minutes count as a wrong password.
+_SIGN_IN_PAUSE = timedelta(minutes=5)
+
+#: The most discovered hosts the window reads, and how many at a time. It draws every one of
+#: them; with more it says that it does not show them all.
+MAX_DISCOVERED_HOSTS = 5000
+_HOSTS_PER_PAGE = 500
+
 
 class TokenInfo(BaseModel):
     """JWT token information."""
     access_token: str
     refresh_token: str
     expires_at: datetime
+
+
+def describe_error(resp: httpx.Response) -> str:
+    """Turn FastAPI's validation error body into one readable line.
+
+    ``{"detail":[{"type":"missing","loc":["body","site_id"],...}]}`` is not
+    something to put in front of an operator on the first command they run.
+    """
+    try:
+        detail = resp.json().get("detail")
+    except Exception:
+        return resp.text
+
+    if not isinstance(detail, list):
+        return str(detail)
+
+    parts = []
+    for item in detail:
+        if not isinstance(item, dict):
+            continue
+        field = ".".join(str(x) for x in item.get("loc", [])[1:]) or "request"
+        parts.append(f"{field}: {item.get('msg', 'invalid')}")
+    return "; ".join(parts) or resp.text
+
+
+class SecondFactorNeeded(AuthenticationError):
+    """The password is right, and the server asks for the code of the second factor."""
+
+    def __init__(self, challenge: str):
+        super().__init__("This account asks for the code of its second factor")
+        self.challenge = challenge
+
+
+def second_factor_challenge(client: httpx.Client, username: str, password: str) -> str:
+    """What the code of an account's second factor is sent with; "" for an account without
+    one. ``/auth/token`` cannot ask for a code and answers 400, which read as a dead end:
+    such an account could not register an agent or connect the window (E1144)."""
+    response = client.post("/api/v1/auth/login", json={"login": username, "password": password})
+    try:
+        answer = response.json() if response.status_code == 200 else {}
+    except ValueError:
+        return ""
+    return str(answer.get("mfa_token") or "") if answer.get("require_mfa") else ""
+
+
+def browser_session(response: httpx.Response) -> TokenInfo:
+    """The login in an answer meant for a browser, which gets it as cookies."""
+    if response.status_code != 200:
+        raise AuthenticationError(describe_error(response))
+    try:
+        return TokenInfo(
+            access_token=response.cookies["freesdn_access"],
+            refresh_token=response.cookies["freesdn_refresh"],
+            expires_at=datetime.utcnow() + timedelta(seconds=response.json()["expires_in"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        raise AuthenticationError("The server's answer holds no login") from None
+
+
+def answer_challenge(client: httpx.Client, challenge: str, code: str) -> TokenInfo:
+    """The login that the code of the second factor completes."""
+    response = client.post(
+        "/api/v1/auth/login/mfa",
+        json={"mfa_token": challenge, "code": code.replace(" ", "")},
+    )
+    return browser_session(response)
+
+
+def is_api_answer(response: httpx.Response) -> bool:
+    """Whether FreeSDN's API said it is there. Its web page answers any address it does not
+    know with 200, also while the API is down (E1145)."""
+    try:
+        return response.status_code == 200 and isinstance(response.json(), dict)
+    except ValueError:
+        return False
+
+
+def adopt_one_by_one(client: httpx.Client, headers: dict, hosts: list[dict]) -> dict:
+    """Adopt hosts that the user named or chose, each by itself. One of them may be a known
+    device at a new address: a bulk adoption refuses it, and this one says that it is another
+    machine or, with a ``device_id``, that it is that device. The answer is that of a bulk
+    adoption."""
+    results = []
+    for host in hosts:
+        resp = client.post("/api/v1/discovery/adopt", json=host, headers=headers)
+        if resp.status_code == 200:
+            result = {**resp.json(), "status": "adopted"}
+        else:
+            result = {"status": "failed", "error": describe_error(resp)}
+        results.append({**result, "ip_address": host["ip_address"]})
+    adopted = sum(result["status"] == "adopted" for result in results)
+    return {
+        "total": len(results),
+        "succeeded": adopted,
+        "failed": len(results) - adopted,
+        "results": results,
+    }
+
+
+def _plain_mac(mac: str | None) -> str:
+    return (mac or "").replace(":", "").replace("-", "").replace(".", "").upper()
+
+
+def _refuse_cross_origin(response: httpx.Response) -> None:
+    """Refuse a redirect off the server's origin before it is followed.
+
+    A login carries the password in its body, and a 307 or 308 sends that body again
+    to wherever the server's answer points; every other call carries the agent's
+    token. A redirect is followed only on the same scheme, host and port, or from
+    HTTP to HTTPS on the same host. The location is not told: it can carry
+    credentials.
+    """
+    if not response.is_redirect:
+        return
+    here = response.request.url
+    try:
+        there = here.join(response.headers["location"])
+    except (KeyError, httpx.InvalidURL):
+        return  # nothing httpx would follow
+    same_host = (there.host or "").lower() == (here.host or "").lower()
+    upgrade = here.scheme == "http" and there.scheme == "https"
+    if same_host and ((there.scheme, there.port) == (here.scheme, here.port) or upgrade):
+        return
+    raise httpx.HTTPStatusError(
+        f"The server answered with HTTP {response.status_code}, a redirect to another "
+        "host, scheme or port; it was not followed",
+        request=response.request,
+        response=response,
+    )
+
+
+async def _refuse_cross_origin_async(response: httpx.Response) -> None:
+    _refuse_cross_origin(response)
 
 
 class FreeSDNClient:
@@ -43,6 +188,7 @@ class FreeSDNClient:
             base_url=self.base_url,
             timeout=30.0,
             follow_redirects=True,
+            event_hooks={"response": [_refuse_cross_origin_async]},
         )
         return self
 
@@ -247,18 +393,14 @@ class FreeSDNClient:
         try:
             if not self._client:
                 async with httpx.AsyncClient(base_url=self.base_url, timeout=10.0) as client:
-                    # Try /health first (root level), then /api/v1/health as fallback
-                    response = await client.get("/health")
-                    if response.status_code == 200:
+                    if is_api_answer(await client.get("/api/v1/health/")):
                         return True
-                    response = await client.get("/api/v1/health")
-                    return response.status_code == 200
+                    # An API reached without the web page before it
+                    return is_api_answer(await client.get("/health"))
             else:
-                response = await self._client.get("/health")
-                if response.status_code == 200:
+                if is_api_answer(await self._client.get("/api/v1/health/")):
                     return True
-                response = await self._client.get("/api/v1/health")
-                return response.status_code == 200
+                return is_api_answer(await self._client.get("/health"))
         except Exception as e:
             logger.warning(f"Connection test failed: {e}")
             return False
@@ -274,6 +416,14 @@ class SyncFreeSDNClient:
     def __init__(self, base_url: str):
         self.base_url = base_url.rstrip("/")
         self._token_info: TokenInfo | None = None
+        # Name and password of this session, in memory only: the login ends after an
+        # hour while the window stays open for days, and /auth/refresh is the browser's.
+        self._stored_creds: tuple[str, str] | None = None
+        self._no_sign_in_before: datetime | None = None
+        # A login with a second factor is renewed by its refresh token: its code is
+        # good for one login.
+        self._renews = False
+        self._renewing = threading.Lock()
 
     def _get_client(self) -> httpx.Client:
         """Get a sync HTTP client."""
@@ -281,14 +431,79 @@ class SyncFreeSDNClient:
             base_url=self.base_url,
             timeout=30.0,
             follow_redirects=True,
+            event_hooks={"response": [_refuse_cross_origin]},
         )
 
     def _get_headers(self) -> dict:
-        """Get request headers with authentication."""
+        """Get request headers with authentication, signing in again when it has ended."""
+        pause = self._no_sign_in_before
+        may_sign_in = self._stored_creds and (pause is None or datetime.utcnow() >= pause)
+        if self._token_info and may_sign_in and not self.is_authenticated:
+            try:
+                self.login(*self._stored_creds)
+            except (AuthenticationError, ConnectionError) as e:
+                # The request goes out with the old login; its refusal reaches the caller.
+                logger.warning(f"Could not sign in again: {e}")
+        elif self._token_info and self._renews:
+            with self._renewing:  # A refresh token is good once, and two threads ask
+                if not self.is_authenticated:
+                    self._renew()
         headers = {"Content-Type": "application/json"}
         if self._token_info:
             headers["Authorization"] = f"Bearer {self._token_info.access_token}"
         return headers
+
+    def _renew(self) -> None:
+        """Go on with a login that has a second factor; the refusal reaches the caller."""
+        try:
+            with self._get_client() as client:
+                response = client.post(
+                    "/api/v1/auth/refresh",
+                    json={"refresh_token": self._token_info.refresh_token},
+                )
+            if response.status_code >= 500 or response.status_code == 429:
+                return  # Busy or starting: the token is still good
+            self._token_info = browser_session(response)
+        except httpx.RequestError as e:
+            logger.warning(f"Could not renew the login: {e}")
+        except AuthenticationError as e:
+            logger.warning(f"The login has ended: {e}")
+            self._renews = False
+
+    def confirm_second_factor(self, challenge: str, code: str) -> None:
+        """Complete the login that ``SecondFactorNeeded`` stopped."""
+        try:
+            with self._get_client() as client:
+                self._token_info = answer_challenge(client, challenge, code)
+        except httpx.RequestError as e:
+            raise ConnectionError(f"Failed to connect to server: {e}") from e
+        self._stored_creds = None
+        self._renews = True
+
+    def _get_all(self, path: str, params: dict[str, Any], per_page: int) -> list[dict]:
+        """Every row of a list the server gives in pages.
+
+        ``per_page`` is the most the server allows for that list. Asking without a page
+        gave the first 20 or 25 rows, so a known device showed up as new.
+        """
+        rows: list[dict] = []
+        page = 1
+        with self._get_client() as client:
+            while True:
+                response = client.get(
+                    path,
+                    params={**params, "page": page, "per_page": per_page},
+                    headers=self._get_headers(),
+                )
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data, dict):
+                    return data or []
+                items = data.get("items", data.get("data", []))
+                rows.extend(items)
+                if not items or len(rows) >= data.get("total", 0):
+                    return rows
+                page += 1
 
     @property
     def is_authenticated(self) -> bool:
@@ -301,13 +516,10 @@ class SyncFreeSDNClient:
         """Test connection to FreeSDN server."""
         try:
             with self._get_client() as client:
-                # Try /health first (root level), then /api/v1/health as fallback
-                response = client.get("/health")
-                if response.status_code == 200:
+                if is_api_answer(client.get("/api/v1/health/")):
                     return True
-                # Try alternate endpoint
-                response = client.get("/api/v1/health")
-                return response.status_code == 200
+                # An API reached without the web page before it
+                return is_api_answer(client.get("/health"))
         except Exception as e:
             logger.warning(f"Connection test failed: {e}")
             return False
@@ -336,57 +548,77 @@ class SyncFreeSDNClient:
                         refresh_token=data["refresh_token"],
                         expires_at=datetime.utcnow() + timedelta(seconds=data.get("expires_in", 3600))
                     )
+                    self._stored_creds = (username, password)
+                    self._renews = False
+                    self._no_sign_in_before = None
                     logger.info(f"Successfully authenticated as {username}")
                     return True
                 elif response.status_code == 401:
+                    # Not offered again: the server locks the account after a few refusals.
+                    self._stored_creds = None
                     raise AuthenticationError("Invalid username or password")
+                elif response.status_code == 400 and (
+                    challenge := second_factor_challenge(client, username, password)
+                ):
+                    self._stored_creds = None
+                    raise SecondFactorNeeded(challenge)
                 else:
-                    raise AuthenticationError(f"Authentication failed: {response.status_code}")
+                    # A server that is busy, starting or limiting logins says nothing
+                    # about the password, and the caller forgets a refused one.
+                    if 400 <= response.status_code < 500:
+                        self._no_sign_in_before = datetime.utcnow() + _SIGN_IN_PAUSE
+                    raise ConnectionError(
+                        f"The server did not accept the login (HTTP {response.status_code})"
+                    )
 
         except httpx.RequestError as e:
             raise ConnectionError(f"Failed to connect to server: {e}")
 
     def get_sites(self) -> list[dict]:
         """Get list of sites."""
-        with self._get_client() as client:
-            response = client.get("/api/v1/sites", headers=self._get_headers())
-            response.raise_for_status()
-            return response.json()
+        return self._get_all("/api/v1/sites", {}, per_page=100)
 
     def get_devices(self, site_id: str | None = None) -> list[dict]:
         """Get list of devices."""
         params = {}
         if site_id:
             params["site_id"] = site_id
-
-        with self._get_client() as client:
-            response = client.get("/api/v1/devices", params=params, headers=self._get_headers())
-            response.raise_for_status()
-            return response.json()
+        return self._get_all("/api/v1/devices", params, per_page=500)
 
     def get_discovered_hosts(
         self,
         site_id: str | None = None,
         show_adopted: bool = False,
-        limit: int = 500,
     ) -> list[dict]:
-        """Get discovered hosts (devices.discovered_hosts) from the backend.
+        """Get discovered hosts (devices.discovered_hosts) from the backend, those seen last
+        first and at most ``MAX_DISCOVERED_HOSTS``.
 
         Powers the unified Inventory panel — the agent's local scan
         results are merged with whatever the backend already knows
         about so an operator never sees a stale ghost row.
         """
-        params: dict[str, Any] = {"limit": limit, "show_adopted": show_adopted}
+        params: dict[str, Any] = {"limit": _HOSTS_PER_PAGE, "show_adopted": show_adopted}
         if site_id:
             params["site_id"] = site_id
+        # By id: a host seen again meanwhile moves to the front, and another one slides
+        # onto the next page a second time.
+        hosts: dict[str, dict] = {}
+        offset = 0
         with self._get_client() as client:
-            response = client.get(
-                "/api/v1/discovery/discovered-hosts",
-                params=params,
-                headers=self._get_headers(),
-            )
-            response.raise_for_status()
-            return response.json()
+            while len(hosts) < MAX_DISCOVERED_HOSTS:
+                response = client.get(
+                    "/api/v1/discovery/discovered-hosts",
+                    params={**params, "offset": offset},
+                    headers=self._get_headers(),
+                )
+                response.raise_for_status()
+                page = response.json()
+                known = len(hosts)
+                hosts.update({host["id"]: host for host in page})
+                if len(page) < _HOSTS_PER_PAGE or len(hosts) == known:
+                    break
+                offset += _HOSTS_PER_PAGE
+        return list(hosts.values())[:MAX_DISCOVERED_HOSTS]
 
     def list_drivers(self) -> list[dict]:
         """List available adapter drivers from the backend.
@@ -448,6 +680,46 @@ class SyncFreeSDNClient:
             response.raise_for_status()
             return response.json()
 
+    def adopt_device(self, device: dict) -> dict:
+        """Adopt the one host the user chose; see :func:`adopt_one_by_one`."""
+        with self._get_client() as client:
+            return adopt_one_by_one(client, self._get_headers(), [device])
+
+    def devices_a_host_may_be(self, site_id: str, host: dict) -> tuple[dict, list[dict]]:
+        """What the server has of a discovered host, and the devices of the site it may be:
+        the one it was seen as until it had another address, and the one that has its
+        address. An adoption does not ask, only the user knows.
+
+        Not a device that has another MAC address, or whose controller or module names it:
+        the server would refuse to make the host that one. Nor any for a host without a MAC
+        address, for the same reason."""
+        mac = _plain_mac(host.get("mac_address"))
+        rows = self.get_discovered_hosts(site_id=site_id)
+        if mac:
+            rows = [row for row in rows if _plain_mac(row.get("mac_address")) == mac]
+        else:
+            # The server takes a row without a MAC first, then the one seen last.
+            rows = [row for row in rows if row.get("ip_address") == host.get("ip_address")]
+            rows.sort(key=lambda row: bool(row.get("mac_address")))
+        if not rows or not rows[0].get("mac_address"):
+            return {}, []
+        row = rows[0]
+        known = row.get("known_as") or {}
+        ids = {row.get("adopted_device_id")}
+        if known.get("ref_type") == "device":
+            ids.add(known.get("ref_id"))
+        ids.discard(None)
+        if not ids:
+            return row, []
+        return row, [
+            device
+            for device in self.get_devices(site_id=site_id)
+            if str(device.get("id")) in ids
+            and not device.get("controller_id")
+            and not device.get("external_id")
+            and _plain_mac(device.get("mac_address")) in ("", _plain_mac(row["mac_address"]))
+        ]
+
     def get_controllers(self, site_id: str | None = None) -> list[dict]:
         """List controllers (UniFi/MikroTik/OpenWrt/OPNsense/etc.).
 
@@ -457,10 +729,7 @@ class SyncFreeSDNClient:
         params = {}
         if site_id:
             params["site_id"] = site_id
-        with self._get_client() as client:
-            response = client.get("/api/v1/controllers/", params=params, headers=self._get_headers())
-            response.raise_for_status()
-            return response.json()
+        return self._get_all("/api/v1/controllers/", params, per_page=100)
 
     def get_credentials(self, site_id: str | None = None) -> list[dict]:
         """List stored credentials for the adopt-dialog picker.
@@ -630,15 +899,7 @@ class SyncFreeSDNClient:
         params = {"search": search}
         if site_id:
             params["site_id"] = site_id
-
-        with self._get_client() as client:
-            response = client.get("/api/v1/devices", params=params, headers=self._get_headers())
-            response.raise_for_status()
-            data = response.json()
-            # Handle paginated response
-            if isinstance(data, dict):
-                return data.get("items", data.get("data", []))
-            return data if data else []
+        return self._get_all("/api/v1/devices", params, per_page=500)
 
     def check_devices_exist(self, mac_addresses: list[str], site_id: str | None = None) -> dict[str, dict]:
         """

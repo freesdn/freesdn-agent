@@ -30,6 +30,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import signal
+import sys
 import time
 
 import pytest
@@ -71,6 +74,9 @@ class _Forever:
         self.stopped = True
 
     async def close(self) -> None:
+        self.stopped = True
+
+    async def finish(self) -> None:
         self.stopped = True
 
     async def handle_command(self, _msg) -> None:
@@ -182,6 +188,72 @@ async def test_a_normal_shutdown_still_stops_everything(wired):
     assert built["listeners"].stopped
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="its event loop takes no signals")
+def test_a_sigterm_lets_the_stop_finish(monkeypatch):
+    """E1135. Old: the loop closed as soon as ``start()`` was back, in the middle of
+    ``stop()``: waiting reports were not kept and the running scan was not ended."""
+    finished = []
+
+    class Daemon:
+        def __init__(self, _config) -> None:
+            self.told = asyncio.Event()
+
+        async def start(self) -> None:
+            os.kill(os.getpid(), signal.SIGTERM)
+            await self.told.wait()
+
+        async def stop(self) -> None:
+            self.told.set()
+            await asyncio.sleep(0.2)
+            finished.append("reports kept, scan ended")
+
+    monkeypatch.setattr(daemon_main, "AgentDaemon", Daemon)
+    monkeypatch.setattr(daemon_main, "_setup_logging", lambda _cfg: None)
+
+    previous = asyncio.new_event_loop()
+    try:
+        assert daemon_main.run_daemon(_config()) == 0
+    finally:
+        asyncio.set_event_loop(previous)
+        previous.close()
+    assert finished == ["reports kept, scan ended"]
+
+
+def test_a_ctrl_c_lets_the_start_finish(monkeypatch):
+    """E1261, as on Windows: no signal handler there, so NSSM's Ctrl-C ends the loop's run.
+    ``start()`` takes its tasks down only after ``stop()``, and needs the loop for it."""
+    finished = []
+
+    class Daemon:
+        def __init__(self, _config) -> None:
+            self.stopped = asyncio.Event()
+
+        async def start(self) -> None:
+            asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGINT)
+            await self.stopped.wait()
+            await asyncio.sleep(0.05)
+            finished.append("start")
+
+        async def stop(self) -> None:
+            finished.append("stop")
+            self.stopped.set()
+
+    def no_handler(*_args) -> None:
+        raise NotImplementedError
+
+    previous, loop = asyncio.new_event_loop(), asyncio.new_event_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", no_handler, raising=False)
+    monkeypatch.setattr(asyncio, "new_event_loop", lambda: loop)
+    monkeypatch.setattr(daemon_main, "AgentDaemon", Daemon)
+    monkeypatch.setattr(daemon_main, "_setup_logging", lambda _cfg: None)
+    try:
+        assert daemon_main.run_daemon(_config()) == 0
+    finally:
+        asyncio.set_event_loop(previous)
+        previous.close()
+    assert finished == ["stop", "start"]
+
+
 def test_a_fatal_rejection_exits_non_zero(wired, monkeypatch):
     """
     ``run_daemon`` returned None and ``_cmd_daemon`` returned 0 regardless, so
@@ -190,6 +262,28 @@ def test_a_fatal_rejection_exits_non_zero(wired, monkeypatch):
     """
     _built, use_ws = wired
     use_ws(_RaisesRejection)
+    monkeypatch.setattr(daemon_main, "_setup_logging", lambda _cfg: None)
+
+    previous = asyncio.new_event_loop()
+    try:
+        assert daemon_main.run_daemon(_config()) == 1
+    finally:
+        asyncio.set_event_loop(previous)
+        previous.close()
+
+
+class _NoKey(_Forever):
+    async def run(self) -> None:
+        from freesdn_agent.core.agent_key import AgentKeyUnavailable
+
+        raise AgentKeyUnavailable("Agent key not found in the keyring or the key file.")
+
+
+def test_a_missing_agent_key_exits_non_zero_with_a_line_not_a_traceback(wired, monkeypatch):
+    """The shipped .deb on a server: the key was missing and PyInstaller printed a
+    traceback ("Failed to execute script 'cli'") for systemd to restart every 10 s."""
+    _built, use_ws = wired
+    use_ws(_NoKey)
     monkeypatch.setattr(daemon_main, "_setup_logging", lambda _cfg: None)
 
     previous = asyncio.new_event_loop()
@@ -246,10 +340,194 @@ def test_an_empty_websocket_url_falls_back_to_the_derived_one():
     assert client.ws_url == "wss://freesdn.example.com/api/v1/agents/ws/ag-12345"
 
 
-async def test_the_daemon_hands_the_stored_url_to_the_client(wired):
+async def _dialled(
+    monkeypatch, stored: str, server: str, attempts: list, by_hand: bool = False
+) -> list[str]:
+    """The addresses an agent dials. ``attempts`` is how each connection ends: an error
+    before the server took it, "worked" for one that lasted for a while, or "not approved"
+    for a server that answered and did not let the agent in."""
+    client = AgentWSClient(
+        "a",
+        server,
+        "site-abc",
+        reconnect_delay=0,
+        websocket_url=stored,
+        **({"websocket_set_by_hand": True} if by_hand else {}),
+    )
+    dialled = []
+
+    async def connect() -> None:
+        dialled.append(client.ws_url)
+        end = attempts.pop(0)
+        if not attempts:
+            client._running = False
+        if end == "not approved":
+            return
+        if end != "worked":
+            raise end
+        client._connected = True
+
+    monkeypatch.setattr(client, "_load_agent_key", lambda: "k")
+    monkeypatch.setattr(client, "_connect_and_run", connect)
+    await asyncio.wait_for(client.run(), timeout=5)
+    return dialled
+
+
+REFUSED = ConnectionRefusedError("nothing listens there")
+
+
+@pytest.mark.parametrize(
+    ("stored", "server", "used"),
+    [
+        (
+            "ws://localhost/api/v1/agents/ws/a",
+            "https://sdn.example.com",
+            "wss://sdn.example.com/api/v1/agents/ws/a",
+        ),
+        # The server's own path is kept, and the port and folder it was registered at.
+        ("ws://127.0.0.1/moved/a", "http://192.0.2.5:8080/", "ws://192.0.2.5:8080/moved/a"),
+        ("ws://[::1]/ws/a", "https://example.com/sdn", "wss://example.com/sdn/ws/a"),
+        # An agent on the server's own machine, and a server that knows its address.
+        ("ws://localhost/ws/a", "http://127.0.0.1", "ws://localhost/ws/a"),
+        ("wss://edge.example.com/ws/a", "http://192.0.2.5", "wss://edge.example.com/ws/a"),
+    ],
+)
+async def test_a_stored_address_of_this_machine_is_not_the_servers(
+    monkeypatch, stored, server, used
+):
+    """E1131: a server without PUBLIC_BASE_URL names localhost, and the agent on another
+    machine dialled itself for ever. This is every start, so an agent that registered
+    before is repaired as well.
+
+    E1262. Old: its own machine came first at every connection, and whatever listened there
+    got the agent's key."""
+    assert await _dialled(monkeypatch, stored, server, ["worked", "worked"]) == [used, used]
+
+
+TUNNEL = "ws://localhost:8000/api/v1/agents/ws/a"
+REGISTERED = "wss://sdn.example.com/api/v1/agents/ws/a"
+
+
+SERVER = "https://sdn.example.com"
+
+
+async def test_its_own_machine_gets_the_key_only_until_the_agent_has_got_in(monkeypatch):
+    """E1262. An older agent does not know who wrote the address, and it may be a tunnel
+    without which there is no way to the server. So it is tried, after the other one."""
+    ends = [REFUSED, REFUSED, "worked", REFUSED, REFUSED]
+    dialled = await _dialled(monkeypatch, TUNNEL, SERVER, ends)
+    assert dialled == [REGISTERED, TUNNEL, REGISTERED, REGISTERED, REGISTERED]
+
+
+async def test_a_tunnel_of_an_older_agent_still_works(monkeypatch):
+    ends = [REFUSED, "worked", REFUSED, "worked"]
+    dialled = await _dialled(monkeypatch, TUNNEL, SERVER, ends)
+    assert dialled == [REGISTERED, TUNNEL] * 2
+
+
+async def test_a_server_that_does_not_let_the_agent_in_is_the_server(monkeypatch):
+    """E1262: it answered, so nobody on the agent's own machine is asked."""
+    ends = ["not approved", "not approved"]
+    assert await _dialled(monkeypatch, TUNNEL, SERVER, ends) == [REGISTERED] * 2
+    ends = [AgentRejected("Invalid credentials"), "worked"]
+    with pytest.raises(AgentRejected):
+        await _dialled(monkeypatch, TUNNEL, SERVER, ends)
+    assert ends == ["worked"], "the key went on to another address"
+
+
+async def test_a_refusal_from_its_own_machine_does_not_end_the_agent(monkeypatch):
+    ends = [REFUSED, AgentRejected("Invalid agent ID"), "worked"]
+    dialled = await _dialled(monkeypatch, TUNNEL, SERVER, ends)
+    assert dialled == [REGISTERED, TUNNEL, REGISTERED]
+
+
+@pytest.mark.parametrize(
+    ("registered", "by_hand"),
+    [("", False), (TUNNEL, False), (REGISTERED, True)],
+    ids=["registered by an older agent", "from the server", "changed since"],
+)
+def test_who_wrote_the_address(registered, by_hand):
+    config = _config(server_url=SERVER, websocket_url=TUNNEL, registered_websocket_url=registered)
+    assert config.daemon.websocket_set_by_hand is by_hand
+
+
+@pytest.mark.parametrize(
+    ("registered", "first"),
+    [("", TUNNEL), (TUNNEL, "ws://192.0.2.5/api/v1/agents/ws/a")],
+    ids=["registered by an older agent", "from the server"],
+)
+async def test_the_key_does_not_go_in_clear_beside_a_tunnel(monkeypatch, registered, first):
+    """E1283. Old: an older agent that was registered at http:// sent its key there first,
+    over the network, although its config named a tunnel."""
+    server = "http://192.0.2.5"
+    config = _config(server_url=server, websocket_url=TUNNEL, registered_websocket_url=registered)
+    by_hand = config.daemon.websocket_set_by_hand
+    dialled = await _dialled(monkeypatch, TUNNEL, server, ["worked", "worked"], by_hand=by_hand)
+    assert dialled == [first] * 2
+
+
+async def test_a_program_that_takes_the_key_and_says_nothing_is_left(monkeypatch):
+    """E1262. Old: the wait for its answer had no end, as it does answer the keepalive."""
+    import websockets
+
+    import freesdn_agent.api.ws_client as ws_mod
+
+    logins = []
+
+    async def silent(ws) -> None:
+        logins.append(await ws.recv())
+        await ws.wait_closed()
+
+    monkeypatch.setattr(ws_mod, "LOGIN_SECONDS", 0.1, raising=False)
+    monkeypatch.setattr(AgentWSClient, "_load_agent_key", lambda _self: "k")
+    async with websockets.serve(silent, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        client = AgentWSClient("a", f"http://127.0.0.1:{port}", "site-abc", reconnect_delay=0)
+        running = asyncio.create_task(client.run())
+        try:
+            async with asyncio.timeout(3):
+                while len(logins) < 2:
+                    await asyncio.sleep(0.01)
+        finally:
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+            await client.close()
+
+
+async def test_an_address_set_by_hand_for_a_tunnel_is_used(monkeypatch):
+    """Old: it was replaced with the one the agent was registered at, whatever answered
+    there. The text is the same as that of a server which does not know its address."""
+    dialled = await _dialled(
+        monkeypatch, TUNNEL, SERVER, ["worked", "worked", "worked"], by_hand=True
+    )
+    assert dialled == [TUNNEL] * 3
+
+
+async def test_the_tunnel_comes_first_again_after_it_was_down(monkeypatch):
+    dialled = await _dialled(
+        monkeypatch, TUNNEL, SERVER, [REFUSED, "worked", "worked"], by_hand=True
+    )
+    assert dialled == [TUNNEL, REGISTERED, TUNNEL]
+
+
+async def test_another_server_on_this_machine_does_not_end_the_agent(monkeypatch):
+    """Its refusal is final only from the server the agent was registered at."""
+    rejected = AgentRejected("Invalid agent ID")
+    dialled = await _dialled(monkeypatch, TUNNEL, SERVER, [rejected, "worked"], by_hand=True)
+    assert dialled == [TUNNEL, REGISTERED]
+    with pytest.raises(AgentRejected):
+        await _dialled(monkeypatch, TUNNEL, SERVER, [rejected, rejected, "worked"], by_hand=True)
+
+
+@pytest.mark.parametrize("by_hand", [False, True])
+async def test_the_daemon_hands_the_stored_url_to_the_client(wired, by_hand):
     """The plumbing, not just the constructor: main.py never passed it."""
     built, _ = wired
-    cfg = _config(websocket_url="wss://edge.example.com/controller/v1/agents/ws/ag-12345")
+    cfg = _config(
+        server_url=SERVER,
+        websocket_url="wss://edge.example.com/controller/v1/agents/ws/ag-12345",
+        registered_websocket_url=REGISTERED if by_hand else "",
+    )
     daemon = daemon_main.AgentDaemon(cfg)
 
     started = asyncio.create_task(daemon.start())
@@ -261,6 +539,7 @@ async def test_the_daemon_hands_the_stored_url_to_the_client(wired):
         built["ws"].kwargs.get("websocket_url")
         == "wss://edge.example.com/controller/v1/agents/ws/ag-12345"
     )
+    assert built["ws"].kwargs["websocket_set_by_hand"] is by_hand
 
 
 # ── a rejected handshake must be legible ────────────────────────

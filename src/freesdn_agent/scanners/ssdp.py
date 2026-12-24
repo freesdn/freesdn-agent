@@ -234,9 +234,9 @@ class SSDPScanner:
                                 hostname=dev_dict.get("hostname", ""),
                                 vendor=dev_dict.get("vendor"),
                                 device_type=DeviceType.UNKNOWN,
-                                open_ports=[],
-                                services={},
-                                raw_data={"ssdp": dev_dict},
+                                discovered_by=self.protocol,
+                                ssdp_info=dev_dict["ssdp_info"],
+                                extra={"ssdp": dev_dict},
                             )
 
                 except TimeoutError:
@@ -296,8 +296,12 @@ class SSDPScanner:
         import aiohttp
 
         try:
+            from freesdn_agent.utils.address_check import checked_connector
+
             timeout = aiohttp.ClientTimeout(total=2)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with aiohttp.ClientSession(
+                timeout=timeout, connector=checked_connector()
+            ) as session:
                 tasks = []
                 for device in self.discovered_devices.values():
                     if device.location:
@@ -311,10 +315,37 @@ class SSDPScanner:
         except Exception as e:
             logger.debug(f"Error fetching device details: {e}")
 
+    @staticmethod
+    def _location_on_the_device(device: SSDPDevice) -> bool:
+        """Whether the description URL a device announced is on the address its answer
+        came from. A ``LOCATION`` names any URL its sender likes (a cloud metadata
+        service, another host's admin page); the agent fetches it only from the device
+        itself, and by address, never a name it would look up (S13-2). An answer can
+        claim any source address, so the device's own address is checked as well:
+        never loopback, link-local, metadata or reserved (N5, 27.01)."""
+        import ipaddress
+
+        from freesdn_agent.utils.address_check import refused_address
+
+        try:
+            parsed = urlparse(device.location)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                return False
+            same = ipaddress.ip_address(parsed.hostname) == ipaddress.ip_address(device.ip_address)
+            return same and not refused_address(parsed.hostname)
+        except ValueError:
+            return False
+
     async def _fetch_description(self, session, device: SSDPDevice):
         """Fetch and parse UPnP device description XML."""
+        if not self._location_on_the_device(device):
+            logger.debug(
+                "Not fetching the description %s announced: not on its own address",
+                device.ip_address,
+            )
+            return
         try:
-            async with session.get(device.location, ssl=False) as response:
+            async with session.get(device.location, ssl=False, allow_redirects=False) as response:
                 if response.status == 200:
                     xml_text = await response.text()
                     self._parse_description_xml(device, xml_text)

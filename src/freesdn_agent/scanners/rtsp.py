@@ -150,21 +150,14 @@ class RTSPScanner:
         Yields:
             ScanResult for each discovered device
         """
-        import ipaddress
-        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from concurrent.futures import ThreadPoolExecutor
 
-        from freesdn_agent.scanners.base import DeviceType, ScanResult
+        from freesdn_agent.scanners.base import DeviceType, ScanResult, probe_each
+        from freesdn_agent.utils.targets import Targets
 
         self.reset()
 
-        # Collect all IPs to scan
-        all_ips = []
-        for target in targets:
-            try:
-                net = ipaddress.ip_network(target, strict=False)
-                all_ips.extend([str(ip) for ip in net.hosts()])
-            except Exception:
-                all_ips.append(target)
+        all_ips = Targets(targets).hosts()
 
         logger.info(f"Starting RTSP scan on {len(all_ips)} hosts")
 
@@ -179,9 +172,9 @@ class RTSPScanner:
             return None
 
         with ThreadPoolExecutor(max_workers=self.concurrency) as executor:
-            future_to_ip = {executor.submit(scan_host, ip): ip for ip in all_ips}
-
-            for future in as_completed(future_to_ip):
+            for _item, future in probe_each(
+                executor, scan_host, ((ip,) for ip in all_ips), self.concurrency * 2
+            ):
                 if self.is_cancelled:
                     break
 
@@ -194,10 +187,14 @@ class RTSPScanner:
                             mac_address=None,
                             hostname="",
                             vendor=result.get('vendor'),
-                            device_type=DeviceType.CAMERA,
-                            open_ports=result.get('ports', [554]),
-                            services={"rtsp": result.get('server', '')},
-                            raw_data={"rtsp": result},
+                            # A recorder is one, a media server is not known here.
+                            device_type=DeviceType.__members__.get(
+                                result["device_type"], DeviceType.UNKNOWN
+                            ),
+                            discovered_by=self.protocol,
+                            open_ports=result["ports"],
+                            services={"rtsp": result["rtsp_info"]["server"]},
+                            extra={"rtsp": result},
                         )
                 except Exception as e:
                     logger.debug(f"RTSP scan error: {e}")

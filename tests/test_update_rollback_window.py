@@ -13,7 +13,7 @@ timed from the first BOOT on that binary. These tests pin that:
 
   * first boot  -> record the boot, do NOT roll back;
   * crash inside the window (a second boot soon after the first) -> roll back;
-  * survived past the window -> healthy, clear the marker.
+  * survived past the window and signed in -> healthy, clear the marker.
 """
 
 from __future__ import annotations
@@ -83,9 +83,9 @@ def test_crash_inside_the_window_rolls_back(marker, monkeypatch) -> None:
 
 
 def test_update_that_survived_the_window_is_healthy(marker) -> None:
-    """Past the window the update is accepted and the marker cleared."""
+    """Past the window an update that has signed in is accepted and the marker cleared."""
     booted = (datetime.now(UTC) - timedelta(seconds=rb._ROLLBACK_WINDOW_SECONDS + 30)).isoformat()
-    _write_marker(marker, first_boot_at=booted)
+    _write_marker(marker, first_boot_at=booted, signed_in=True)
 
     assert rb.check_rollback_needed() is False
     assert not marker.exists(), "a healthy update must clear its marker"

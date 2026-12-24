@@ -60,6 +60,7 @@ class SADPScanner(BaseScanner):
     SCANNER_NAME = "sadp"
     DISPLAY_NAME = "Hikvision SADP"
     REQUIRES_ROOT = False  # UDP broadcast works without privileges
+    USES_INTERFACE = True
 
     def __init__(self):
         super().__init__()
@@ -315,19 +316,13 @@ class SADPScanner(BaseScanner):
 
     def _create_result(self, device: SADPDevice) -> ScanResult:
         """Convert SADPDevice to ScanResult."""
-        # Build open ports list
-        open_ports = [device.http_port, device.sdk_server_port, 554]  # HTTP, SDK, RTSP
-        if device.support_https:
-            open_ports.append(443)
-
-        # Build protocols list
-        protocols = ["SADP", "RTSP", "ONVIF"]
-        if device.support_https:
-            protocols.append("HTTPS")
+        # The ports the camera itself named
+        open_ports = [port for port in (device.http_port, device.sdk_server_port) if port]
 
         # Build extra info
         extra = {
             "discovery_method": "sadp",
+            "protocols": ["SADP"],
             "hikvision": True,
             "activated": device.is_activated,
             "dhcp_enabled": device.dhcp_enabled,
@@ -344,14 +339,16 @@ class SADPScanner(BaseScanner):
 
         return ScanResult(
             ip_address=device.ip_address,
-            mac_address=device.mac_address,
+            # The parser's stand-in for an answer without one is no address of a device.
+            mac_address=None if device.mac_address == "00:00:00:00:00:00" else device.mac_address,
             hostname=device.model,
             device_type=DeviceType.CAMERA,
+            discovered_by=self.SCANNER_NAME,
             vendor="Hikvision",
             model=device.model,
-            firmware=device.firmware_version,
+            serial_number=device.serial_number or None,
+            firmware_version=device.firmware_version or None,
             open_ports=open_ports,
-            protocols=protocols,
             extra=extra,
         )
 

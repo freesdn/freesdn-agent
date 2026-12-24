@@ -8,6 +8,7 @@ Requires root/admin for raw socket access.
 """
 
 import asyncio
+import ipaddress
 import logging
 import struct
 from datetime import UTC, datetime
@@ -37,6 +38,18 @@ LLDP_TLV_SYSTEM_DESC = 6
 LLDP_TLV_SYSTEM_CAP = 7
 LLDP_TLV_MGMT_ADDR = 8
 
+# What a neighbour is, by the bit of its system capabilities (802.1AB, table 8-4)
+SYSTEM_CAPABILITIES = (
+    "other",
+    "repeater",
+    "bridge",
+    "wlan-access-point",
+    "router",
+    "telephone",
+    "docsis-cable-device",
+    "station",
+)
+
 # Chassis ID subtypes
 CHASSIS_SUBTYPE_MAC = 4
 CHASSIS_SUBTYPE_NET = 5
@@ -61,6 +74,16 @@ def _parse_ip(data: bytes) -> str:
     return data.hex()
 
 
+def _management_ip(data: bytes) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """The address in a management address TLV; None for another kind, a MAC for example."""
+    length, kind = data[0], data[1] if len(data) > 1 else 0
+    if kind == 1 and length >= 5 and len(data) >= 6:
+        return ipaddress.IPv4Address(data[2:6])
+    if kind == 2 and length >= 17 and len(data) >= 18:
+        return ipaddress.IPv6Address(data[2:18])
+    return None
+
+
 def parse_lldp_tlvs(raw: bytes) -> dict[str, Any]:
     """
     Parse LLDP TLV chain from raw Ethernet payload.
@@ -76,6 +99,7 @@ def parse_lldp_tlvs(raw: bytes) -> dict[str, Any]:
     if len(raw) > 9000:
         return result
 
+    addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
     while offset + 2 <= len(raw) and max_tlvs > 0:
         max_tlvs -= 1
 
@@ -135,16 +159,20 @@ def parse_lldp_tlvs(raw: bytes) -> dict[str, Any]:
                 "available": caps_available,
                 "enabled": caps_enabled,
             }
+            result["capabilities"] = [
+                name for bit, name in enumerate(SYSTEM_CAPABILITIES) if caps_enabled >> bit & 1
+            ]
 
-        elif tlv_type == LLDP_TLV_MGMT_ADDR and len(data) >= 4:
-            addr_len = data[0]
-            addr_subtype = data[1]
-            if addr_subtype == 1 and addr_len >= 5 and len(data) >= 6:  # IPv4
-                result["management_address"] = _parse_ip(data[2:6])
-            elif addr_subtype == 2 and addr_len >= 17 and len(data) >= 18:  # IPv6
-                result["management_address"] = data[2:18].hex(":")
-            elif addr_len > 1 and len(data) >= 2 + addr_len - 1:
-                result["management_address"] = data[2:2 + addr_len - 1].hex()
+        elif tlv_type == LLDP_TLV_MGMT_ADDR and (address := _management_ip(data)):
+            addresses.append(address)
+
+    if addresses:
+        # A switch may name several, and the last one was taken: one that is reached from
+        # elsewhere before a link-local one, IPv4 before IPv6, then the first.
+        best = min(addresses, key=lambda ip: (ip.is_link_local, ip.version))
+        result["management_address"] = str(best)
+        # Under this name a server before 27.01.0-beta.4 reads it (E1136)
+        result["mgmt_address"] = str(best)
 
     return result
 

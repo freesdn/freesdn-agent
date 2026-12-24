@@ -127,35 +127,29 @@ def uninstall_launchd() -> str:
 
 def install_windows_service() -> str:
     """
-    Generate instructions / scripts for Windows service installation.
+    Instructions for running the agent as a Windows service, with NSSM (Non-Sucking
+    Service Manager).
 
-    Uses NSSM (Non-Sucking Service Manager) when available,
-    otherwise provides sc.exe instructions.
+    ``sc create`` alone does not do: the agent is a console program, so Windows waits for
+    an answer it does not give and stops it with error 1053.
     """
     exe = shutil.which(AGENT_BIN)
-    if not exe:
-        exe = f"{sys.executable} -m freesdn_agent.daemon.cli daemon"
-
-    nssm = shutil.which("nssm")
-    if nssm:
-        return (
-            "NSSM detected. Run as Administrator:\n"
-            f'  nssm install FreeSDNAgent "{exe}" daemon\n'
-            "  nssm set FreeSDNAgent DisplayName \"FreeSDN Agent\"\n"
-            "  nssm set FreeSDNAgent Description \"FreeSDN Network Discovery Agent\"\n"
-            "  nssm set FreeSDNAgent Start SERVICE_AUTO_START\n"
-            "  nssm start FreeSDNAgent"
-        )
-
-    return (
-        "Install as Windows service (run as Administrator):\n"
-        f'  sc create FreeSDNAgent binPath= "{exe} daemon" start= auto\n'
-        "  sc description FreeSDNAgent \"FreeSDN Network Discovery Agent\"\n"
-        "  sc start FreeSDNAgent\n"
+    program = f'"{exe}" daemon' if exe else f'"{sys.executable}" -m freesdn_agent.daemon.cli daemon'
+    steps = (
+        "Run as Administrator:\n"
+        f"  nssm install FreeSDNAgent {program}\n"
+        "  nssm set FreeSDNAgent DisplayName \"FreeSDN Agent\"\n"
+        "  nssm set FreeSDNAgent Description \"FreeSDN Network Discovery Agent\"\n"
+        "  nssm set FreeSDNAgent Start SERVICE_AUTO_START\n"
+        "  nssm set FreeSDNAgent ObjectName .\\<account> <password>\n"
+        "  nssm start FreeSDNAgent\n"
         "\n"
-        "For more robust service management, install NSSM:\n"
-        "  https://nssm.cc/download"
+        "<account> is the one that registered the agent: its settings and its key belong\n"
+        "to that account, and the service's default account cannot read them."
     )
+    if shutil.which("nssm"):
+        return f"NSSM detected. {steps}"
+    return f"Install NSSM first: https://nssm.cc/download\n\n{steps}"
 
 
 def uninstall_windows_service() -> str:

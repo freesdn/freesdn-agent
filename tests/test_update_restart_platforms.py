@@ -32,6 +32,8 @@ def _capture(monkeypatch, platform: str) -> list[list[str]]:
 
     monkeypatch.setattr(subprocess, "Popen", _fake_popen)
     monkeypatch.setattr("freesdn_agent.services.updater.sys.platform", platform)
+    # A test runner can be a systemd service itself, as GitHub's is: not the agent's unit.
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
 
     svc = UpdaterService.__new__(UpdaterService)
     svc._trigger_restart()

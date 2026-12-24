@@ -173,6 +173,52 @@ async def test_cancellation_drains_sender_and_receiver(fake_keyring):
             await asyncio.gather(runner, *children, return_exceptions=True)
 
 
+class TestSignInAfterAnUpdate:
+    """The note a rollback goes by: whether this build has signed in (its key was right)."""
+
+    @pytest.fixture
+    def marker(self, tmp_path, monkeypatch):
+        from freesdn_agent.services import rollback
+
+        monkeypatch.setattr(rollback, "_binary_path", lambda: tmp_path / "freesdn-agent")
+        path = tmp_path / rollback._MARKER_NAME
+        path.write_text('{"first_boot_at": "2026-12-22T10:00:00+00:00"}')
+        return path
+
+    async def test_a_sign_in_is_noted(self, fake_keyring, marker) -> None:
+        async with _FakeServer() as server:
+            client = _mk_client(server.port)
+            run_task = asyncio.create_task(client.run())
+            try:
+                await asyncio.wait_for(_wait_for(lambda: client.connected), timeout=2.0)
+                assert json.loads(marker.read_text()) == {
+                    "first_boot_at": "2026-12-22T10:00:00+00:00",
+                    "signed_in": True,
+                }
+            finally:
+                await client.close()
+                await _settle(run_task)
+
+    async def test_a_refusal_is_none(self, fake_keyring, marker) -> None:
+        async with _FakeServer() as server:
+            server.auth_response = {"type": "auth_error", "message": "Invalid credentials"}
+            with pytest.raises(AgentRejected):
+                await asyncio.wait_for(_mk_client(server.port).run(), timeout=2.0)
+        assert "signed_in" not in json.loads(marker.read_text())
+
+    async def test_without_an_update_nothing_is_written(self, fake_keyring, marker) -> None:
+        marker.unlink()
+        async with _FakeServer() as server:
+            client = _mk_client(server.port)
+            run_task = asyncio.create_task(client.run())
+            try:
+                await asyncio.wait_for(_wait_for(lambda: client.connected), timeout=2.0)
+            finally:
+                await client.close()
+                await _settle(run_task)
+        assert list(marker.parent.iterdir()) == []
+
+
 class TestAuthHandshake:
     @pytest.mark.asyncio
     async def test_sends_agent_key_and_site_id_on_connect(self, fake_keyring) -> None:

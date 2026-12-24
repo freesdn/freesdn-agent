@@ -4,9 +4,14 @@ Main Window for FreeSDN Agent.
 The primary application window containing all UI components.
 """
 
+import asyncio
 import logging
+import threading
+from collections.abc import Callable
 from datetime import datetime
+from typing import Any
 
+import httpx
 from PySide6.QtCore import Signal, Slot
 from PySide6.QtGui import QAction, QCloseEvent
 from PySide6.QtWidgets import (
@@ -19,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from freesdn_agent import __app_name__, __version__
+from freesdn_agent.api.client import MAX_DISCOVERED_HOSTS, SyncFreeSDNClient
 from freesdn_agent.core.config import get_config
 from freesdn_agent.core.constants import (
     WINDOW_MIN_HEIGHT,
@@ -41,6 +47,17 @@ from freesdn_agent.utils.export import write_csv
 logger = logging.getLogger(__name__)
 
 
+def _trouble_of(error: Exception) -> str:
+    """Why the server gave no answer, for whoever looks at the window."""
+    if isinstance(error, httpx.HTTPStatusError):
+        if error.response.status_code == 401:
+            return "the server refuses this login; disconnect and connect again"
+        return f"the server answers with an error ({error.response.status_code})"
+    if isinstance(error, httpx.TransportError):
+        return "the server cannot be reached"
+    return f"no usable answer from the server: {error}"
+
+
 class MainWindow(QMainWindow):
     """Main application window."""
 
@@ -48,6 +65,10 @@ class MainWindow(QMainWindow):
     scan_started = Signal()
     scan_stopped = Signal()
     scan_completed = Signal(list)  # List of discovered devices
+    #: The client and the site it was asked of, and what the server said (or the error).
+    _inventory_loaded = Signal(object, object, object)
+    #: How many neighbours of a full scan the server could not store.
+    _neighbours_left_out = Signal(int)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -56,6 +77,17 @@ class MainWindow(QMainWindow):
         # has run -- reading an unset attribute there would raise instead of
         # telling the operator there is nothing to export.
         self._last_results: list = []
+        self._inventory_loading = False
+        self._load_inventory_again = False
+        self._inventory_loaded.connect(self._on_inventory_loaded)
+        self._neighbours_left_out.connect(self._on_neighbours_left_out)
+        # What the server said last, of which client and site, what of it could not be
+        # read, and why it does not answer now.
+        self._latest_managed: list[dict] = []
+        self._latest_discovered: list[dict] = []
+        self._inventory_place: tuple[Any, Any] = (None, None)
+        self._inventory_unread: list[str] = []
+        self._server_trouble = ""
 
         self.config = get_config()
         self.scan_manager = get_scan_manager()
@@ -342,7 +374,7 @@ class MainWindow(QMainWindow):
         self.config.ui.window_height = self.height()
         self.config.ui.window_x = self.x()
         self.config.ui.window_y = self.y()
-        self.config.save()
+        self.config.save_from_window()
 
     # --- Event Handlers ---
 
@@ -558,6 +590,12 @@ class MainWindow(QMainWindow):
         self.scan_completed.emit(results)
         self._notify_tray(scanning=False)
 
+        # Each entry was added when the first scanner saw the host. Show, and adopt, all
+        # that the scanners after it found as well.
+        self.discovery_panel.clear_devices()
+        for result in results:
+            self.discovery_panel.add_device(self._device_dict(result))
+
         # Update the Discovered tab title with the new count, and
         # auto-switch to it so the user immediately sees results.
         # If the user manually navigated to a different tab during the
@@ -757,17 +795,21 @@ class MainWindow(QMainWindow):
         """Handle scan progress update."""
         self.progress_widget.update_progress(progress)
 
-    @Slot(object)
-    def _on_device_found(self, result) -> None:
-        """Handle device found during scan."""
-        # Convert result to dict if needed
+    @staticmethod
+    def _device_dict(result) -> dict:
+        """A scan result as the discovery panel keeps it."""
         if hasattr(result, '__dataclass_fields__'):
             from dataclasses import asdict
             device_dict = asdict(result)
             if hasattr(result, 'device_type') and result.device_type:
                 device_dict['device_type'] = result.device_type.value if hasattr(result.device_type, 'value') else str(result.device_type)
-        else:
-            device_dict = dict(result) if not isinstance(result, dict) else result
+            return device_dict
+        return dict(result) if not isinstance(result, dict) else result
+
+    @Slot(object)
+    def _on_device_found(self, result) -> None:
+        """Handle device found during scan."""
+        device_dict = self._device_dict(result)
 
         mac = device_dict.get("mac_address")
         ip = device_dict.get("ip_address")
@@ -810,6 +852,9 @@ class MainWindow(QMainWindow):
     def _on_connection_changed(self, connected: bool) -> None:
         """Handle connection status change."""
         self.status_bar.set_connection_status(connected)
+        self._notify_tray(connected=connected)
+        self._server_trouble = ""
+        self.connection_panel.set_trouble("")
 
         # Enable/disable adopt functionality
         self.discovery_panel.set_adopt_enabled(connected)
@@ -823,96 +868,158 @@ class MainWindow(QMainWindow):
             self.managed_panel.set_status("Not connected")
             self.managed_panel.stop_auto_refresh()
             self.discovery_panel.set_managed_macs(set())
+            self._show_of(None, None)
+            self._refresh_inventory_panel()
+
+    def _show_of(self, client: SyncFreeSDNClient | None, site_id: str | None) -> None:
+        """Forget what another server or site said; what this one said stays."""
+        if self._inventory_place != (client, site_id):
+            self._inventory_place = (client, site_id)
+            self._latest_managed, self._latest_discovered = [], []
+            self._inventory_unread = []
+            self.discovery_panel.set_managed_ips(set())
+
+    def _say_server_trouble(self, trouble: str) -> None:
+        """Show in every place that shows the connection whether the server answers.
+
+        Only a hidden panel said so: the window and the tray stayed connected and green
+        for days while the server was down or refused the login (E1132).
+        """
+        if trouble != self._server_trouble:
+            self._server_trouble = trouble
+            self.connection_panel.set_trouble(trouble)
+            self.status_bar.set_connection_status(not trouble)
+            self._notify_tray(connected=not trouble)
 
     def _load_managed_devices(self) -> None:
-        """Load managed devices from FreeSDN server."""
+        """Load the site's devices and discovered hosts from the server, and show them.
+
+        On a thread of its own: every minute up to ten requests for the hosts alone, and the
+        window stood still for them. One at a time; asked again meanwhile (a device was
+        adopted), it loads once more after.
+        """
         client = self.connection_panel.get_client()
         site_id = self.connection_panel.get_site_id()
 
         if not client or not site_id:
             return
+        if self._inventory_loading:
+            self._load_inventory_again = True
+            return
 
+        self._inventory_loading = True
+        self.managed_panel.set_status("Loading devices...")
+        threading.Thread(
+            target=self._fetch_inventory,
+            args=(client, site_id),
+            name="load-inventory",
+            daemon=True,
+        ).start()
+
+    def _fetch_inventory(self, client: SyncFreeSDNClient, site_id: str) -> None:
+        """Ask the server (runs in a thread); the window takes the answer in its own."""
+        answer: dict[str, Any] | Exception
         try:
-            self.managed_panel.set_status("Loading devices...")
-            QApplication.processEvents()
+            answer = self._inventory_of(client, site_id)
+        except Exception as exc:
+            answer = exc
+        try:
+            self._inventory_loaded.emit(client, site_id, answer)
+        except RuntimeError:
+            logger.debug("The window closed while its inventory was loading")
 
-            # Fetch devices for the selected site (for display)
-            response = client.get_devices(site_id=site_id)
+    @staticmethod
+    def _inventory_of(client: SyncFreeSDNClient, site_id: str) -> dict[str, Any]:
+        """All the window shows of a site, and what it leaves out of a scan's results."""
 
-            # Handle paginated response
-            if isinstance(response, dict):
-                site_devices = response.get("items", response.get("data", []))
-            else:
-                site_devices = response if response else []
+        def items(response: Any) -> list[dict]:
+            if isinstance(response, dict):  # Paginated
+                return response.get("items", response.get("data", []))
+            return response or []
 
-            self.managed_panel.set_devices(site_devices)
-            self.managed_panel.set_status("Connected to site")
-            self._latest_managed = list(site_devices)
+        # Fetch devices for the selected site (for display)
+        site_devices = items(client.get_devices(site_id=site_id))
 
-            # Pull discovered hosts from the backend so the unified
-            # Inventory panel shows everything the system knows about
-            # this site — not just whatever's currently in the local
-            # ScanPanel buffer. Best-effort: if the call fails we still
-            # have the managed list and the local discoveries.
-            try:
-                disc_response = client.get_discovered_hosts(
-                    site_id=site_id, show_adopted=False,
-                )
-                discovered_hosts = (
-                    disc_response if isinstance(disc_response, list) else []
-                )
-            except Exception as exc:
-                logger.debug("Could not fetch discovered hosts: %s", exc)
-                discovered_hosts = []
-            self._latest_discovered = discovered_hosts
-            self._refresh_inventory_panel()
+        # Pull discovered hosts from the backend so the unified
+        # Inventory panel shows everything the system knows about
+        # this site, not just whatever's currently in the local
+        # ScanPanel buffer. Best-effort: if the call fails we still
+        # have the managed list and the local discoveries. None is not "no hosts":
+        # the list was emptied each time the server was too slow for it (E1137).
+        try:
+            response = client.get_discovered_hosts(site_id=site_id, show_adopted=False)
+            discovered = response if isinstance(response, list) else None
+        except Exception as exc:
+            logger.warning("Could not fetch discovered hosts: %s", exc)
+            discovered = None
 
-            # For MAC filtering, fetch ALL devices across all sites
-            # This prevents adopting devices that exist in other sites
-            all_response = client.get_devices()  # No site filter
-            if isinstance(all_response, dict):
-                all_devices = all_response.get("items", all_response.get("data", []))
-            else:
-                all_devices = all_response if all_response else []
-
-            # Build MAC set from all devices
+        # For MAC filtering, fetch ALL devices across all sites
+        # This prevents adopting devices that exist in other sites
+        macs = set()
+        for device in items(client.get_devices()):  # No site filter
             # Support both 'mac' and 'mac_address' field names (API returns 'mac')
-            all_macs = set()
-            for device in all_devices:
-                mac = device.get("mac_address") or device.get("mac")
-                if mac:
-                    normalized = mac.replace(":", "").replace("-", "").replace(".", "").upper()
-                    all_macs.add(normalized)
+            mac = device.get("mac_address") or device.get("mac")
+            if mac:
+                macs.add(mac.replace(":", "").replace("-", "").replace(".", "").upper())
+
+        # Controllers (UniFi/MikroTik/OpenWrt/...) have no MAC in the
+        # schema. Pull them and feed their IPs as a secondary filter
+        # so scan rows for managed gateways aren't shown as unknown.
+        ips: set[str] | None = set()
+        try:
+            for c in items(client.get_controllers()):
+                host = c.get("host") or c.get("management_ip") or c.get("ip_address")
+                if host:
+                    ips.add(str(host))
+        except Exception as exc:
+            logger.warning("Could not fetch controllers for IP filter: %s", exc)
+            ips = None
+
+        return {"managed": list(site_devices), "discovered": discovered, "macs": macs, "ips": ips}
+
+    @Slot(object, object, object)
+    def _on_inventory_loaded(
+        self, client: SyncFreeSDNClient, site_id: str, answer: dict[str, Any] | Exception
+    ) -> None:
+        """Show what the server said, unless the window is on another server or site now."""
+        self._inventory_loading = False
+        still_there = (
+            self.connection_panel.get_client() is client
+            and self.connection_panel.get_site_id() == site_id
+        )
+        if still_there:
+            self._show_of(client, site_id)
+        if still_there and isinstance(answer, Exception):
+            logger.error(f"Failed to load managed devices: {answer}")
+            self.managed_panel.set_status(f"Error: {answer}")
+            self._say_server_trouble(_trouble_of(answer))
+            self._refresh_inventory_panel()
+        elif still_there:
+            self._say_server_trouble("")
+            self.managed_panel.set_devices(answer["managed"])
+            self.managed_panel.set_status("Connected to site")
+            self._latest_managed = answer["managed"]
+            self._inventory_unread = []
+            if answer["discovered"] is None:
+                self._inventory_unread.append("discovered hosts")
+            else:
+                self._latest_discovered = answer["discovered"]
 
             # Update discovery panel with ALL managed MACs for filtering
-            self.discovery_panel.set_managed_macs(all_macs)
-
-            # Controllers (UniFi/MikroTik/OpenWrt/...) have no MAC in the
-            # schema. Pull them and feed their IPs as a secondary filter
-            # so scan rows for managed gateways aren't shown as unknown.
-            controller_ips: set[str] = set()
-            try:
-                ctrl_resp = client.get_controllers()
-                if isinstance(ctrl_resp, dict):
-                    controllers = ctrl_resp.get("items", ctrl_resp.get("data", []))
-                else:
-                    controllers = ctrl_resp or []
-                for c in controllers:
-                    host = c.get("host") or c.get("management_ip") or c.get("ip_address")
-                    if host:
-                        controller_ips.add(str(host))
-            except Exception as exc:
-                logger.debug("Could not fetch controllers for IP filter: %s", exc)
-            self.discovery_panel.set_managed_ips(controller_ips)
-
+            self.discovery_panel.set_managed_macs(answer["macs"])
+            if answer["ips"] is None:
+                self._inventory_unread.append("controllers")
+            else:
+                self.discovery_panel.set_managed_ips(answer["ips"])
+            self._refresh_inventory_panel()
             logger.info(
-                f"Loaded {len(site_devices)} site devices, {len(all_macs)} total MACs, "
-                f"{len(controller_ips)} controller IPs for filtering"
+                f"Loaded {len(answer['managed'])} site devices, {len(answer['macs'])} total "
+                f"MACs, {len(answer['ips'] or ())} controller IPs for filtering"
             )
 
-        except Exception as e:
-            logger.error(f"Failed to load managed devices: {e}")
-            self.managed_panel.set_status(f"Error: {e}")
+        if self._load_inventory_again or not still_there:
+            self._load_inventory_again = False
+            self._load_managed_devices()
 
     @Slot()
     def _on_refresh_managed(self) -> None:
@@ -934,7 +1041,17 @@ class MainWindow(QMainWindow):
                 if hasattr(self.connection_panel, "get_site_name")
                 else "site"
             )
-            self.inventory_panel.set_status(f"Connected to {site_name}")
+            status = f"Connected to {site_name}"
+            if self.connection_panel.get_client() is None:
+                status = "Not connected"
+            elif self._server_trouble:
+                status = f"Not up to date: {self._server_trouble}"
+            elif self._inventory_unread:
+                unread = " and ".join(self._inventory_unread)
+                status += f" (not up to date: could not read the {unread})"
+            if len(discovered) >= MAX_DISCOVERED_HOSTS:
+                status += f" (discovered: only the {MAX_DISCOVERED_HOSTS} hosts seen last)"
+            self.inventory_panel.set_status(status)
         except Exception:
             logger.debug("Inventory panel refresh failed", exc_info=True)
 
@@ -980,31 +1097,45 @@ class MainWindow(QMainWindow):
         # parallel. Best-effort: failures (no privileges, scapy
         # missing) log + skip without blocking the host scan.
         if scan_type.lower() == "full":
-            import asyncio as _aio
-            _aio.create_task(
-                self._capture_lldp_during_full_scan(),
-                name="lldp-capture-during-full-scan",
-            )
+            self._capture_lldp_during_full_scan()
 
-    async def _capture_lldp_during_full_scan(self) -> None:
-        """Run a 30s LLDP sniff alongside Full Scan and push edges to backend."""
+    def _capture_lldp_during_full_scan(self) -> None:
+        """Run a 30s LLDP sniff alongside Full Scan and push edges to backend.
+
+        On a thread of its own: the window runs Qt's event loop, and asyncio has none
+        here to put a task on. What the window knows is read before the thread starts,
+        since widgets belong to the window's thread.
+        """
+        threading.Thread(
+            target=self._capture_and_push_lldp,
+            args=(
+                self.scan_panel.get_selected_interfaces() or None,
+                self.connection_panel.get_client(),
+                self.connection_panel.get_site_id(),
+                self._neighbours_left_out.emit,
+            ),
+            name="lldp-capture-during-full-scan",
+            daemon=True,
+        ).start()
+
+    @staticmethod
+    def _capture_and_push_lldp(
+        interfaces: list[str] | None,
+        client: SyncFreeSDNClient | None,
+        site_id: str | None,
+        say_left_out: Callable[[int], None],
+    ) -> None:
+        """Listen for LLDP neighbours and send them to the server (runs in a thread)."""
         try:
             from freesdn_agent.scanners.lldp_capture import capture_lldp_edges
 
-            interfaces = self.scan_panel.get_selected_interfaces() or None
-            edges = await capture_lldp_edges(
-                duration_seconds=30, interfaces=interfaces,
+            edges = asyncio.run(
+                capture_lldp_edges(duration_seconds=30, interfaces=interfaces)
             )
             if not edges:
                 logger.info("LLDP capture finished with no edges")
                 return
 
-            client = self.connection_panel.get_client() if hasattr(
-                self, "connection_panel"
-            ) else None
-            site_id = self.connection_panel.get_site_id() if hasattr(
-                self, "connection_panel"
-            ) else None
             if not client or not site_id:
                 logger.warning("LLDP edges captured but no client/site for push")
                 return
@@ -1014,8 +1145,18 @@ class MainWindow(QMainWindow):
                 "LLDP edges pushed: %d captured, server says %s",
                 len(edges), summary,
             )
+            if summary.get("skipped"):  # An older server does not say it
+                say_left_out(summary["skipped"])
         except Exception:
             logger.exception("LLDP capture-during-full-scan failed")
+
+    @Slot(int)
+    def _on_neighbours_left_out(self, count: int) -> None:
+        """In the status bar, where the progress of the scan does not write over it."""
+        self.status_bar.showMessage(
+            f"{count} LLDP neighbour(s) could not be stored; the server's log names them",
+            60_000,
+        )
 
     @Slot(dict)
     def _on_device_selected(self, device: dict) -> None:
@@ -1039,7 +1180,8 @@ class MainWindow(QMainWindow):
     def _adopt_devices(self, devices: list) -> None:
         """Open the AdoptDialog to review + adopt selected devices.
 
-        Routes through POST /discovery/adopt/bulk which:
+        Routes through POST /discovery/adopt for one host and /discovery/adopt/bulk for
+        several, which:
         - auto-matches driver from each row's fingerprint (or "generic" fallback)
         - marks the matching DiscoveredHost row as is_adopted on success
         - returns per-row succeeded/failed status
@@ -1097,7 +1239,7 @@ class MainWindow(QMainWindow):
 
     @Slot(dict)
     def _on_adoption_finished(self, result: dict) -> None:
-        """Refresh tabs after AdoptDialog completes its bulk submit."""
+        """Refresh tabs after AdoptDialog completes its submit."""
         logger.info(
             "Adoption completed: %s/%s succeeded, %s failed",
             result.get("succeeded", 0),
@@ -1132,7 +1274,7 @@ class MainWindow(QMainWindow):
             theme_manager.apply_theme(mode, app)
             # Save preference
             self.config.ui.theme = mode.value
-            self.config.save()
+            self.config.save_from_window()
             self._update_theme_menu()
 
     def _update_theme_menu(self) -> None:

@@ -7,6 +7,10 @@ override per row before hitting Adopt.
 
 After submit we show a result section in-place (succeeded / failed /
 skipped per IP) so the operator doesn't lose context to another dialog.
+
+One host that may be a device the user has already is adopted as they say:
+as that device, or as a new one. Of several, the server refuses such a host
+and the table shows why.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMessageBox,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -32,17 +37,17 @@ logger = logging.getLogger(__name__)
 
 
 # Sentinel used in the driver column when the user wants the backend to
-# auto-pick. We send driver_id=None to /adopt/bulk in this case.
+# auto-pick. We send no driver_id in this case.
 AUTO_DRIVER_LABEL = "Auto (server picks)"
 AUTO_DRIVER_VALUE = ""  # empty string → None on submit
 
 
 class AdoptDialog(QDialog):
-    """Modal review dialog for bulk adoption.
+    """Modal review dialog for the adoption of one host or many.
 
     Signals:
-        adoption_finished(dict): emitted after the bulk POST returns. The
-            payload is the BulkAdoptResponse dict — caller uses it to
+        adoption_finished(dict): emitted after the POST returns. The
+            payload is a BulkAdoptResponse dict: caller uses it to
             refresh Discovered + Managed tabs.
     """
 
@@ -228,14 +233,61 @@ class AdoptDialog(QDialog):
             payload.append(entry)
         return payload
 
+    def _as_the_user_says(self, entry: dict) -> dict | None:
+        """The adoption of the one host. If it may be a device they have, only they know
+        whether it is that one. None if they do not say."""
+        host, devices = self._client.devices_a_host_may_be(self._site_id, entry)
+        if not devices:
+            return entry
+        names = " or ".join(
+            f"{device['name']} ({device.get('ip_address') or 'no IP address'})"
+            for device in devices
+        )
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle("Is it a device you have?")
+        box.setTextFormat(Qt.PlainText)  # The names come from the network
+        box.setText(
+            f"The host {host['mac_address']} at {host['ip_address']} may be a device of this "
+            f"site: {names}."
+        )
+        box.setInformativeText(
+            "If it is, that device gets the MAC address and the IP address of the host and "
+            "keeps everything else. The driver and the credential chosen here are only for a "
+            "new device."
+        )
+        those = []
+        for device in devices:
+            one = "this device" if len(devices) == 1 else device["name"].replace("&", "&&")
+            those.append((box.addButton(f"It is {one}", QMessageBox.YesRole), device))
+        another = box.addButton("It is another device", QMessageBox.NoRole)
+        box.setDefaultButton(box.addButton(QMessageBox.Cancel))
+        box.exec()
+        said = box.clickedButton()
+        for button, device in those:
+            if said == button:
+                where = {key: host[key] for key in ("ip_address", "mac_address")}
+                return {**entry, **where, "device_id": device["id"]}
+        return entry if said == another else None
+
     def _on_adopt(self) -> None:
         payload = self._build_payload()
         self.adopt_btn.setEnabled(False)
         self.adopt_btn.setText("Adopting…")
         try:
-            self._result = self._client.bulk_adopt_devices(payload)
+            if len(payload) == 1:
+                adoption = self._as_the_user_says(payload[0])
+                if adoption is None:
+                    self.adopt_btn.setText("Adopt")
+                    self.adopt_btn.setEnabled(True)
+                    return
+                self._result = self._client.adopt_device(adoption)
+                # The caller knows the host by the address it was chosen with.
+                self._result["results"][0]["ip_address"] = payload[0]["ip_address"]
+            else:
+                self._result = self._client.bulk_adopt_devices(payload)
         except Exception as exc:
-            logger.exception("bulk_adopt_devices failed")
+            logger.exception("The adoption failed")
             self._result = {
                 "total": len(payload),
                 "succeeded": 0,
@@ -261,16 +313,12 @@ class AdoptDialog(QDialog):
         bad = self._result.get("failed", 0)
         msg = f"<b>Adoption complete</b> — {ok}/{total} adopted, {bad} failed."
         # Per-row status into the table (replace driver col with status)
-        status_by_ip = {r.get("ip_address"): r for r in self._result.get("results", [])}
-        for row in range(self.table.rowCount()):
-            ip = self.table.item(row, 0).text()
-            res = status_by_ip.get(ip)
-            if not res:
-                continue
+        # The results have the order of the request: two hosts may have one address.
+        for row, res in enumerate(self._result.get("results", [])):
             status = res.get("status", "unknown")
             err = res.get("error", "")
             cell_text = (
-                f"✓ adopted ({res.get('driver_id', '')})"
+                f"✓ {res.get('message') or 'adopted'} ({res.get('driver_id', '')})"
                 if status == "adopted"
                 else f"✗ {err or status}"
             )
@@ -282,6 +330,7 @@ class AdoptDialog(QDialog):
                 item.setForeground(Qt.red)
             self.table.removeCellWidget(row, 3)
             self.table.setItem(row, 3, item)
+        self.table.resizeRowsToContents()  # A reason has more than one line
         self.result_label.setText(msg)
         self.result_label.setVisible(True)
 

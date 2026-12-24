@@ -48,6 +48,9 @@ def staged(tmp_path, monkeypatch):
         "freesdn_agent.services.updater.write_rollback_marker",
         lambda **_kw: None,
     )
+    monkeypatch.setattr("freesdn_agent.services.updater.sys.platform", "win32")
+    # These images are no programs; that one is tried first is test_update_trial.py's.
+    monkeypatch.setattr("freesdn_agent.services.updater._trial", lambda _binary: "")
 
     real_replace = os.replace
 
@@ -80,6 +83,19 @@ def test_staging_frees_the_target_path_before_moving_the_new_binary_in(staged) -
     backup = target.with_suffix(target.suffix + ".bak")
     assert backup.exists(), "the previous image must be kept for rollback"
     assert backup.read_bytes() == b"OLD-RUNNING-IMAGE"
+
+
+def test_the_trial_runs_a_file_that_ends_in_exe(staged, monkeypatch) -> None:
+    """Old: ``.tmp``. Windows, or a virus scanner there, may refuse to start such a program,
+    and then every update after this one would have been refused."""
+    svc, target = staged
+    tried = []
+    monkeypatch.setattr(
+        "freesdn_agent.services.updater._trial", lambda binary: tried.append(binary) or ""
+    )
+
+    assert svc._stage_binary(b"NEW-IMAGE", "1.0.1") is True
+    assert [(path.parent, path.suffix) for path in tried] == [(target.parent, ".exe")]
 
 
 def test_a_failed_move_in_puts_the_running_binary_back(staged, monkeypatch) -> None:

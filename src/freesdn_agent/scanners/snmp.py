@@ -8,12 +8,18 @@ import logging
 import secrets
 import socket
 from collections.abc import Callable, Generator
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from freesdn_agent.scanners.base import BaseScanner, DeviceType, ScanProgress, ScanResult
+from freesdn_agent.scanners.base import (
+    BaseScanner,
+    DeviceType,
+    ScanProgress,
+    ScanResult,
+    probe_each,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -215,17 +221,13 @@ class SNMPScanner(BaseScanner):
             ))
 
         with ThreadPoolExecutor(max_workers=self.concurrency) as executor:
-            futures = {
-                executor.submit(self._query_host, ip): ip
-                for ip in targets
-            }
-
-            for future in as_completed(futures):
+            for (ip,), future in probe_each(
+                executor, self._query_host, ((ip,) for ip in targets), self.concurrency * 2
+            ):
                 if self._cancelled:
                     break
 
                 completed += 1
-                ip = futures[future]
 
                 try:
                     result = future.result()

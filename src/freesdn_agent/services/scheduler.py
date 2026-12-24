@@ -5,14 +5,20 @@ Runs scheduled network scans using a pure-Python cron expression parser.
 Supports standard 5-field cron: minute hour day-of-month month day-of-week.
 
 Schedule entries can be defined in local config or pushed from the server
-via the ``update_schedule`` WebSocket command for hot-reload.
+via the ``update_schedule`` WebSocket command for hot-reload. Both run side by
+side: what the server pushes replaces only what it pushed before.
 """
 
 import asyncio
+import json
 import logging
-from datetime import UTC, datetime
+import re
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
+from freesdn_agent.core.config import ScheduleEntry, _write_whole
 from freesdn_agent.utils.aio import StoppableSleeper
 
 logger = logging.getLogger(__name__)
@@ -28,6 +34,17 @@ MAX_SCHEDULE_ENTRIES = 50
 
 # Minimum cron interval — reject expressions that fire more than once per 5 min
 _MIN_INTERVAL_MINUTES = 5
+
+# How many minutes back a late tick looks. No more than the interval above, so that a
+# machine that slept starts a schedule once and not for each time it missed.
+_CATCH_UP_MINUTES = 5
+
+
+def schedules_path(directory: Path, agent_id: str) -> Path:
+    """Where the schedules that the server pushed wait for the next start: beside the
+    config, one file per agent id, as for the kept reports."""
+    name = re.sub(r"[^A-Za-z0-9_.-]", "_", agent_id)[:128] or "agent"
+    return Path(directory) / f"schedules-{name}.json"
 
 
 # =============================================================================
@@ -214,37 +231,87 @@ class SchedulerService:
     Runs scheduled scans based on cron expressions.
 
     Each schedule entry maps to a ``ScheduleEntry`` from config.
-    The scheduler ticks every 60 seconds, checks all schedules,
+    The scheduler ticks at every full minute, checks all schedules,
     and fires matching ones via the scan manager.
 
     Concurrency is bounded by a semaphore to prevent resource exhaustion.
     """
 
-    def __init__(self, ws_client, scan_manager, schedules: list | None = None):
+    def __init__(
+        self,
+        ws_client,
+        scan_manager,
+        schedules: list | None = None,
+        store: Path | None = None,
+    ):
         """
         Args:
             ws_client: AgentWSClient for reporting results.
             scan_manager: AsyncScanManager to run scans.
-            schedules: Initial list of ScheduleEntry (from config).
+            schedules: The list of ScheduleEntry of the local config.
+            store: Where the server's schedules are kept over a restart.
         """
         self._ws = ws_client
         self._scan_manager = scan_manager
         self._running = False
         self._scan_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_SCANS)
 
-        # (ScheduleEntry, CronExpression, last_fired, active_task | None)
-        self._schedules: list[list] = []  # mutable inner lists for task tracking
-
         self._sleeper = StoppableSleeper()
 
-        if schedules:
-            self._load_schedules(schedules)
+        # (ScheduleEntry, CronExpression, last_fired, active_task | None), the inner lists
+        # mutable for task tracking. Apart by where they come from: the server sends its
+        # list, also an empty one, at every connect, and that ended the local ones (E1138).
+        self._store = store
+        self._local, _ = self._load_schedules(schedules or [])
+        self._pushed, _ = self._load_schedules(self._read_store())
 
-    def _load_schedules(self, entries: list) -> None:
-        """Parse schedule entries and build cron expressions."""
+    @property
+    def _schedules(self) -> list[list]:
+        """Every schedule that runs here."""
+        return self._local + self._pushed
+
+    def _read_store(self) -> list[ScheduleEntry]:
+        """The schedules the server pushed last, for a start while it is away."""
+        if self._store is None:
+            return []
+        try:
+            kept = json.loads(self._store.read_text(encoding="utf-8"))
+            return [ScheduleEntry.model_validate(entry) for entry in kept]
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning("Could not read the server's schedules: %s", type(exc).__name__)
+            return []
+
+    def _write_store(self, entries: list[ScheduleEntry]) -> None:
+        if self._store is None:
+            return
+        try:
+            _write_whole(self._store, json.dumps([entry.model_dump() for entry in entries]))
+        except OSError as exc:
+            logger.warning("Could not keep the server's schedules: %s", type(exc).__name__)
+
+    def _load_schedules(self, entries: list) -> tuple[list[list], list[dict[str, str]]]:
+        """Parse schedule entries and build cron expressions.
+
+        Returns those that will run and each enabled one that will not, with the reason,
+        so the server can tell a saved schedule that will never run here from one that
+        will."""
         new_schedules: list[list] = []
+        skipped: list[dict[str, str]] = []
+        for entry in entries[MAX_SCHEDULE_ENTRIES:]:
+            if entry.enabled:
+                skipped.append(
+                    {
+                        "name": entry.name,
+                        "reason": f"over the {MAX_SCHEDULE_ENTRIES}-schedule limit",
+                    }
+                )
         for entry in entries[:MAX_SCHEDULE_ENTRIES]:
-            if not entry.enabled or not entry.cron:
+            if not entry.enabled:
+                continue
+            if not entry.cron:
+                skipped.append({"name": entry.name, "reason": "no cron expression"})
                 continue
             try:
                 cron = CronExpression(entry.cron)
@@ -263,6 +330,15 @@ class SchedulerService:
                         cron.min_gap_minutes,
                         _MIN_INTERVAL_MINUTES,
                     )
+                    skipped.append(
+                        {
+                            "name": entry.name,
+                            "reason": (
+                                f"fires {cron.min_gap_minutes} minute(s) apart, less than "
+                                f"the {_MIN_INTERVAL_MINUTES}-minute minimum"
+                            ),
+                        }
+                    )
                     continue
 
                 # [entry, cron, last_fired, active_task]
@@ -272,13 +348,14 @@ class SchedulerService:
                     entry.name,
                     entry.cron,
                 )
-            except ValueError:
+            except ValueError as exc:
                 logger.warning(
                     "Invalid cron expression for schedule %r: %s",
                     entry.name,
                     entry.cron,
                     exc_info=True,
                 )
+                skipped.append({"name": entry.name, "reason": f"invalid cron: {exc}"})
 
         if len(entries) > MAX_SCHEDULE_ENTRIES:
             logger.warning(
@@ -287,15 +364,27 @@ class SchedulerService:
                 len(entries),
             )
 
-        self._schedules = new_schedules
+        return new_schedules, skipped
 
-    def update_schedules(self, entries: list) -> None:
-        """Hot-reload schedules (e.g. from server-pushed config)."""
+    @property
+    def loaded_count(self) -> int:
+        """How many of the server's schedules are loaded and will fire."""
+        return len(self._pushed)
+
+    def update_schedules(self, entries: list) -> list[dict[str, str]]:
+        """Take the server's list in place of its last one, and keep it. Returns the
+        schedules not loaded, each with its reason."""
         logger.info("Reloading %d schedule(s)", len(entries))
-        self._load_schedules(entries)
+        self._pushed, skipped = self._load_schedules(entries)
+        self._write_store(entries)
+        return skipped
 
     async def run(self) -> None:
-        """Main scheduler loop — tick every 60 seconds."""
+        """Main scheduler loop: tick at every full minute.
+
+        A fixed sleep of 60 seconds looked at whatever minute it woke in, and a schedule
+        of a minute that it slept over was not run, without a word (E1141).
+        """
         self._running = True
 
         if not self._schedules:
@@ -303,9 +392,13 @@ class SchedulerService:
 
         logger.info("Scheduler started with %d schedule(s)", len(self._schedules))
 
+        one = timedelta(minutes=1)
+        checked = datetime.now(UTC).replace(second=0, microsecond=0)
         while self._running:
+            now = datetime.now(UTC)
+            to_next_minute = _TICK_INTERVAL - now.second - now.microsecond / 1_000_000
             try:
-                if await self._sleeper.sleep(_TICK_INTERVAL):
+                if await self._sleeper.sleep(to_next_minute):
                     break
             except asyncio.CancelledError:
                 break
@@ -313,8 +406,21 @@ class SchedulerService:
             if not self._running:
                 break
 
-            now = datetime.now(UTC)
-            await self._check_schedules(now)
+            now = datetime.now(UTC).replace(second=0, microsecond=0)
+            if now < checked:  # The clock was set back
+                checked = now - one
+            due = max(checked + one, now - one * (_CATCH_UP_MINUTES - 1))
+            if due > checked + one:
+                logger.warning(
+                    "The agent was held up or this machine slept from %s to %s UTC; "
+                    "a scan scheduled in that time was not run",
+                    f"{checked + one:%Y-%m-%d %H:%M}",
+                    f"{due - one:%Y-%m-%d %H:%M}",
+                )
+            while due <= now:
+                await self._check_schedules(due)
+                due += one
+            checked = now
 
     async def _check_schedules(self, now: datetime) -> None:
         """Fire any schedules matching the current minute."""
@@ -328,7 +434,7 @@ class SchedulerService:
                 continue
 
             # Prevent double-firing within the same minute
-            if last_fired and (now - last_fired).total_seconds() < 120:
+            if last_fired and abs((now - last_fired).total_seconds()) < 120:
                 continue
 
             # Don't fire if previous run for this schedule is still active
@@ -358,19 +464,21 @@ class SchedulerService:
         and ``error`` text instead — same channel, the backend handler
         records the failure run the same way.
         """
-        from freesdn_agent.services.async_scan_manager import ScanJob, ScanType
+        from freesdn_agent.services.async_scan_manager import ScanIncomplete, ScanJob, ScanType
 
+        # This run's id, and the server's id for its schedule: a rename while it ran,
+        # or a name reused afterwards, cannot move the run to another schedule, and a
+        # report sent again after a reconnect is recorded once.
+        ids: dict[str, Any] = {
+            "schedule_id": getattr(entry, "id", "") or None,
+            "run_id": str(uuid4()),
+        }
         # Bounded concurrency
         async with self._scan_semaphore:
             started = datetime.now(UTC)
             try:
-                try:
-                    scan_type = ScanType(entry.scan_type)
-                except ValueError:
-                    scan_type = ScanType.QUICK
-
                 job = ScanJob(
-                    scan_type=scan_type,
+                    scan_type=ScanType(entry.scan_type),
                     interfaces=[entry.interface] if entry.interface else [""],
                     targets=entry.targets or None,
                 )
@@ -380,6 +488,7 @@ class SchedulerService:
                 device_count = len(results) if results else 0
 
                 payload: dict[str, Any] = {
+                    **ids,
                     "schedule_name": entry.name,
                     "scan_type": entry.scan_type,
                     "targets": entry.targets,
@@ -402,14 +511,18 @@ class SchedulerService:
             except Exception as exc:
                 duration = (datetime.now(UTC) - started).total_seconds()
                 logger.exception("Scheduled scan %r failed", entry.name)
+                found = exc.results if isinstance(exc, ScanIncomplete) else []
                 # Send as a tagged scan_result so the backend records the
                 # failure in the same agent_schedule_runs history table
                 # (status=failed) instead of as a separate error channel
                 # entry. Operators want one timeline of runs, not two.
                 try:
                     await self._ws.send_report("scan_result", {
+                        **ids,
                         "schedule_name": entry.name,
                         "scan_type": entry.scan_type,
+                        "device_count": len(found),
+                        "devices": [r.to_dict() for r in found],
                         "status": "failed",
                         "error": str(exc) or "Scheduled scan failed",
                         "duration_seconds": duration,

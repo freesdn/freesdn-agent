@@ -77,6 +77,11 @@ def has_raw_socket_capability() -> bool:
     return False
 
 
+def is_root() -> bool:
+    """Whether this process is root, which may restart a service. CAP_NET_RAW may not."""
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
 def check_admin_privileges() -> bool:
     """
     Check whether the agent can perform privileged network operations.

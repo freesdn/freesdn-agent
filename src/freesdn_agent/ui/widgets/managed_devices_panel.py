@@ -55,6 +55,8 @@ class ManagedDeviceModel(QStandardItemModel):
 
     def set_devices(self, devices: list[dict]) -> None:
         """Set all devices (replaces existing)."""
+        if devices == self._devices:
+            return
         self.removeRows(0, self.rowCount())
         self._devices.clear()
         self._devices_by_mac.clear()

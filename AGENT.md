@@ -47,7 +47,7 @@ scans, passive LLDP, auto-update).
        │
        │ heartbeat every 30s
        │
-       │ cron fires
+       │ cron fires (UTC)
        │   ┌─────────────┐
        │   │ Run scan    │
        │   │ Find hosts  │
@@ -79,7 +79,7 @@ scans, passive LLDP, auto-update).
 ```bash
 # After downloading the package
 sudo dpkg -i freesdn-agent_*.deb
-# Configure Secret Service and register as the dedicated service account:
+# Register as the dedicated service account (no keyring needed):
 # see DEPLOYMENT.md, Linux (systemd). Approve the agent in the FreeSDN UI.
 sudo systemctl enable --now freesdn-agent
 journalctl -u freesdn-agent -f
@@ -91,9 +91,11 @@ journalctl -u freesdn-agent -f
 # Download win64-freesdn-agent.exe from the release assets.
 # Place it in the path configured for NSSM below.
 freesdn-agent register --server https://freesdn.example.com --site-id <uuid>
-# Run as a Windows service via NSSM (see DEPLOYMENT.md for the full recipe):
-nssm install FreeSDN-Agent "C:\Program Files\FreeSDN Agent\freesdn-agent.exe" daemon
-nssm start FreeSDN-Agent
+# Run as a Windows service via NSSM (see DEPLOYMENT.md for the full recipe),
+# under the account that registered the agent:
+nssm install FreeSDNAgent "C:\Program Files\FreeSDN Agent\freesdn-agent.exe" daemon
+nssm set FreeSDNAgent ObjectName .\<account> <password>
+nssm start FreeSDNAgent
 ```
 
 ### macOS
@@ -110,8 +112,8 @@ chmod +x macos-freesdn-agent
 ./macos-freesdn-agent daemon
 ```
 
-The experimental packaging scripts do not establish macOS installation or
-service acceptance. See `DEPLOYMENT.md` for the separate launchd recipe.
+The experimental package script installs the program only. There is no launchd
+service yet.
 
 ## Configuration
 
@@ -127,7 +129,8 @@ Key sections:
   "freesdn": { "url": "https://...", "site_id": "..." },
   "daemon": {
     "agent_id": "...",            // populated by `register`
-    "websocket_url": "ws://...",
+    "websocket_url": "ws://...",  // the same; change it only for a tunnel
+    "registered_websocket_url": "ws://...", // leave it: tells a change of yours
     "heartbeat_interval": 30,     // seconds
     "auto_update_enabled": true,
     "auto_update_interval": 300,  // 5 min minimum
@@ -145,7 +148,8 @@ Key sections:
 
 The agent's API key is stored in the OS keyring (Windows Credential
 Manager / macOS Keychain / Linux Secret Service), never in the JSON
-config.
+config. A Linux server has no keyring: there it goes to a separate
+`agent.key` file, mode 600, that only the agent's account can read.
 
 ## CLI reference
 
@@ -154,7 +158,7 @@ config.
 freesdn-agent register --server URL --site-id UUID
 freesdn-agent unregister
 freesdn-agent status
-freesdn-agent daemon                # run in foreground (or under systemd/NSSM/launchd)
+freesdn-agent daemon                # run in foreground (or under systemd/NSSM)
 
 # Scans
 freesdn-agent scan --type quick --targets 192.168.1.0/24
@@ -188,9 +192,10 @@ freesdn-agent schedule remove <id>
 ## Security model
 
 - **Agent auth** is hash-based: the agent_key (random base64 url-safe
-  string) is stored in the keyring; the backend stores SHA-256 of the
-  key. Every authenticated request sends `X-Agent-ID` +
-  `X-Agent-Key` and the backend compares hashes.
+  string) is stored in the keyring, or in `agent.key` on a Linux
+  system without one; the backend stores SHA-256 of the key. Every
+  authenticated request sends `X-Agent-ID` + `X-Agent-Key` and the
+  backend compares hashes.
 - **Release downloads** require the same X-Agent-Key headers.
   Unguessable UUIDs are no longer the only defense.
 - **Release signing** uses backend-generated ECDSA-P256. Agents
@@ -220,5 +225,5 @@ freesdn-agent schedule remove <id>
 ## Troubleshooting
 
 See `agent/DEPLOYMENT.md` for the troubleshooting runbook covering
-five common operational scenarios (keyring missing, schedule never
+five common operational scenarios (agent key not found, schedule never
 fires, results don't appear, multi-agent racing, uninstall).

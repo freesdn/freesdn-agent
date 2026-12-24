@@ -31,7 +31,9 @@ __all__ = [
     "OVERLAY_HINTS",
     "friendly_name",
     "interface_networks",
+    "interfaces_for_targets",
     "is_overlay",
+    "lan_interfaces",
     "local_networks",
     "usable_ipv4",
 ]
@@ -173,3 +175,60 @@ def local_networks() -> list[str]:
             if network not in nets:
                 nets.append(network)
     return nets
+
+
+def lan_interfaces() -> list[str]:
+    """Interfaces with a usable IPv4 network, virtual adapters left out.
+
+    The ``local_networks`` rule applied per interface, for a scan that names no
+    targets: each interface then scans its own networks, and docker0's /16 or a
+    hypervisor switch is not among them.
+    """
+    try:
+        import netifaces
+
+        ifaces = netifaces.interfaces()
+    except Exception:
+        return []
+    return [
+        iface
+        for iface in ifaces
+        if not iface.startswith("lo")
+        and not is_overlay(friendly_name(iface))
+        and interface_networks(iface)
+    ]
+
+
+def interfaces_for_targets(targets: list[str]) -> list[str]:
+    """The local interfaces whose networks hold any of ``targets``.
+
+    An explicit target decides the interface, not the other way round: running
+    every scanner once per interface pinged the same /24 once per Docker bridge.
+    A virtual adapter counts here, because a target inside one was chosen on
+    purpose. Hostnames and routed targets match nothing, and the caller then lets
+    the OS route.
+    """
+    wanted = []
+    for target in targets:
+        try:
+            wanted.append(ipaddress.ip_network(str(target).strip(), strict=False))
+        except ValueError:
+            continue
+    if not wanted:
+        return []
+    try:
+        import netifaces
+
+        ifaces = netifaces.interfaces()
+    except Exception:
+        return []
+    chosen: list[str] = []
+    for iface in ifaces:
+        if iface.startswith("lo"):
+            continue
+        for network in interface_networks(iface):
+            net = ipaddress.ip_network(network)
+            if any(w.version == net.version and w.overlaps(net) for w in wanted):
+                chosen.append(iface)
+                break
+    return chosen

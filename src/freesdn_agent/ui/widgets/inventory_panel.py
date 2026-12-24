@@ -160,6 +160,7 @@ class InventoryPanel(QFrame):
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
+        self._shown: tuple[list[dict], list[dict]] | None = None
         self._setup_ui()
         self._refresh_timer = QTimer(self)
         self._refresh_timer.timeout.connect(
@@ -270,9 +271,11 @@ class InventoryPanel(QFrame):
         managed: list[dict],
         discovered: list[dict],
     ) -> None:
-        rows = merge_into_inventory(managed, discovered)
-        self.model.set_rows(rows)
-        self._update_count()
+        # Drawn again only when something changed: that ends the selection, every minute.
+        if (managed, discovered) != self._shown:
+            self._shown = (managed, discovered)
+            self.model.set_rows(merge_into_inventory(managed, discovered))
+            self._update_count()
         self.updated_label.setText(
             f"Updated: {datetime.now().strftime('%H:%M:%S')}",
         )

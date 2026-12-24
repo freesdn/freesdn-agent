@@ -11,7 +11,15 @@ from typing import Any
 
 import aiohttp
 
-from freesdn_agent.services.async_scan_manager import AsyncScanManager, ScanJob, ScanType
+from freesdn_agent.services.async_scan_manager import (
+    STOP_WAIT,
+    AsyncScanManager,
+    ScanIncomplete,
+    ScanJob,
+    ScanType,
+)
+from freesdn_agent.utils.address_check import checked_connector
+from freesdn_agent.utils.netiface import interfaces_for_targets, lan_interfaces
 
 logger = logging.getLogger(__name__)
 
@@ -19,8 +27,10 @@ logger = logging.getLogger(__name__)
 _PROXY_MAX_TIMEOUT = 120.0
 _PROXY_MAX_BYTES = 50_000_000
 
-#: Ceiling for any single command, whose timeout also arrives over the wire.
-_COMMAND_MAX_TIMEOUT = 600.0
+#: Ceiling for any single command, whose timeout also arrives over the wire. The server
+#: lets an operator give a scan this long as well; with 10 minutes here a longer scan was
+#: cut off without a word of what it had found (E355).
+_COMMAND_MAX_TIMEOUT = 1800.0
 
 
 class TaskExecutor:
@@ -74,12 +84,17 @@ class TaskExecutor:
             )
             return
 
+        if cmd_type == "scan_network":
+            # A scan stops itself at its limit and reports what it found until then, so
+            # the limit here only catches one that does not.
+            work = self._handle_scan_network(payload, cmd_id, time_limit=timeout)
+            timeout += 2 * STOP_WAIT
+        else:
+            work = handler(self, payload, cmd_id)
+
         self._active_tasks += 1
         try:
-            result = await asyncio.wait_for(
-                handler(self, payload, cmd_id),
-                timeout=timeout,
-            )
+            result = await asyncio.wait_for(work, timeout=timeout)
             await self._ws.send_report(
                 "action_result",
                 {"status": "completed", "result": result},
@@ -107,36 +122,29 @@ class TaskExecutor:
     # -----------------------------------------------------------------
 
     async def _handle_scan_network(
-        self, payload: dict, cmd_id: str
+        self, payload: dict, cmd_id: str, time_limit: float | None = None
     ) -> dict:
-        """Execute a network scan."""
-        scan_type_str = payload.get("scan_type", "quick")
-        try:
-            scan_type = ScanType(scan_type_str)
-        except ValueError:
-            scan_type = ScanType.QUICK
-
+        """Execute a network scan, for at most ``time_limit`` seconds."""
+        scan_type = ScanType(payload.get("scan_type", "quick"))
         targets = payload.get("targets", [])
         interfaces = payload.get("interfaces", [])
 
         if not interfaces:
-            # Auto-detect
-            try:
-                import netifaces
-                interfaces = [
-                    iface for iface in netifaces.interfaces()
-                    if any(
-                        not addr.get("addr", "").startswith("127.")
-                        for addr in netifaces.ifaddresses(iface).get(netifaces.AF_INET, [])
-                    )
-                ]
-            except ImportError:
-                interfaces = ["eth0"]
+            # Explicit targets decide the interface (the target's own LAN, or one
+            # run the OS routes); no targets means each real LAN interface scans
+            # its own networks. Taking every IPv4 interface ran each scanner once
+            # per interface: the shipped .deb on the lab (2026-12-10) pinged the
+            # same /24 four times, once per Docker bridge, and a scan without
+            # targets would have swept docker0's /16.
+            interfaces = (
+                interfaces_for_targets(targets) if targets else lan_interfaces()
+            ) or [""]
 
         job = ScanJob(
             scan_type=scan_type,
             interfaces=interfaces,
             targets=targets or None,
+            time_limit=time_limit,
         )
 
         # Progress callback runs in ThreadPoolExecutor (sync context),
@@ -158,19 +166,24 @@ class TaskExecutor:
                 loop,
             )
 
-        results = await self._scan_manager.run_scan(
-            job,
-            on_progress=on_progress,
-        )
+        failure: ScanIncomplete | None = None
+        try:
+            results = await self._scan_manager.run_scan(
+                job,
+                on_progress=on_progress,
+            )
+        except ScanIncomplete as exc:
+            failure, results = exc, exc.results
 
         # Send scan_result report with all devices
         devices = [r.to_dict() for r in results]
-        await self._ws.send_report(
-            "scan_result",
-            {"devices": devices, "total": len(devices)},
-            command_id=cmd_id,
-        )
+        report: dict[str, Any] = {"devices": devices, "total": len(devices)}
+        if failure:
+            report |= {"status": "failed", "error": str(failure)}
+        await self._ws.send_report("scan_result", report, command_id=cmd_id)
 
+        if failure:
+            raise failure
         return {"total_devices": len(devices)}
 
     async def _handle_fingerprint_device(
@@ -186,7 +199,14 @@ class TaskExecutor:
             interfaces=[""],
             targets=[ip],
         )
-        results = await self._scan_manager.run_scan(job)
+        try:
+            results = await self._scan_manager.run_scan(job)
+        except ScanIncomplete as exc:
+            if not exc.results:
+                raise
+            # One of a dozen scanners failed; what the others know is the answer.
+            logger.warning("Fingerprint of %s is incomplete: %s", ip, exc)
+            results = exc.results
         return {
             "devices": [r.to_dict() for r in results],
             "total": len(results),
@@ -282,7 +302,11 @@ class TaskExecutor:
             return {"error": "Updater service not initialized"}
 
         updated = await updater.check_and_apply()
-        return {"update_applied": updated}
+        answer: dict[str, Any] = {"update_applied": updated}
+        if not updated and updater.refusal:
+            # A task fails only by its error; every refusal read as completed (E1140).
+            answer["error"] = updater.refusal
+        return answer
 
     async def _handle_update_schedule(
         self, payload: dict, cmd_id: str
@@ -296,13 +320,33 @@ class TaskExecutor:
             return {"error": "Scheduler service not initialized"}
 
         schedules_raw = payload.get("schedules", [])
+        if not isinstance(schedules_raw, list):
+            schedules_raw = []
 
-        # Parse raw dicts into ScheduleEntry objects
+        # Parse raw dicts into ScheduleEntry objects, one at a time: one entry that
+        # does not parse is skipped with its reason, not the whole update.
+        from pydantic import ValidationError
+
         from freesdn_agent.core.config import ScheduleEntry
-        entries = [ScheduleEntry.model_validate(s) for s in schedules_raw]
 
-        scheduler.update_schedules(entries)
-        return {"schedules_loaded": len(entries)}
+        entries = []
+        skipped: list[dict[str, str]] = []
+        for raw in schedules_raw:
+            try:
+                entries.append(ScheduleEntry.model_validate(raw))
+            except ValidationError as exc:
+                name = raw.get("name") if isinstance(raw, dict) else None
+                reason = f"not a schedule: {exc.error_count()} error(s)"
+                skipped.append({"name": str(name or "?"), "reason": reason})
+
+        skipped.extend(scheduler.update_schedules(entries))
+        # What will run, and what will not and why: the count of what was received
+        # read as loaded even when entries were skipped (B33).
+        return {
+            "schedules_received": len(schedules_raw),
+            "schedules_loaded": scheduler.loaded_count,
+            "skipped": skipped,
+        }
 
     async def _handle_restart(
         self, payload: dict, cmd_id: str
@@ -313,7 +357,10 @@ class TaskExecutor:
         if self._daemon:
             # Schedule stop after a short delay so the result can be sent first
             async def _delayed_stop():
+                from freesdn_agent.services.rollback import end_was_no_crash
+
                 await asyncio.sleep(1.0)
+                end_was_no_crash()
                 await self._daemon.stop()
             asyncio.create_task(_delayed_stop(), name="daemon-restart")
 
@@ -361,7 +408,11 @@ class TaskExecutor:
                 payload["username"], payload.get("password", "") or ""
             )
         try:
-            connector = aiohttp.TCPConnector(ssl=None if verify_ssl else False)
+            # The host is resolved here and refused if ANY address it resolves to
+            # is loopback, link-local, metadata or reserved; the connection goes to
+            # the checked address (utils/address_check.py). The controller's policy
+            # names the device but cannot see what a name resolves to on this LAN.
+            connector = checked_connector(ssl=None if verify_ssl else False)
             async with aiohttp.ClientSession(connector=connector) as session:
                 async with session.request(
                     method,
@@ -387,7 +438,14 @@ class TaskExecutor:
                     # decision moves to the party that is actually trusted.
                     allow_redirects=False,
                 ) as resp:
-                    raw = await resp.content.read(max_bytes + 1)
+                    # One read returns what has arrived so far, not the whole body: a
+                    # page in several pieces came back cut and not marked as such.
+                    raw = bytearray()
+                    while len(raw) <= max_bytes:
+                        chunk = await resp.content.read(max_bytes + 1 - len(raw))
+                        if not chunk:
+                            break
+                        raw.extend(chunk)
                     return {
                         "status_code": resp.status,
                         "headers": dict(resp.headers),

@@ -99,7 +99,7 @@ class _TrapProtocol(asyncio.DatagramProtocol):
         try:
             self.queue.put_nowait((data, source_ip))
         except asyncio.QueueFull:
-            self._listener._stats["dropped"] += 1
+            self._listener.drop()
 
     def error_received(self, exc: Exception) -> None:
         logger.debug("SNMP trap socket error: %s", exc)
@@ -112,8 +112,8 @@ class _TrapProtocol(asyncio.DatagramProtocol):
 class SNMPTrapListener(BaseListener):
     """SNMP trap receiver using asyncio DatagramProtocol."""
 
+    # Opening the port decides whether this process may: see the syslog listener.
     LISTENER_NAME = "SNMP-Trap"
-    REQUIRES_ROOT = True  # Port 162
 
     async def run(self) -> None:
         port = self._config.snmp_trap_port

@@ -19,7 +19,11 @@ import socket
 import sys
 
 from freesdn_agent import __version__
+from freesdn_agent.core import agent_key as agent_key_store
 from freesdn_agent.core.config import Config, get_config
+from freesdn_agent.listeners import down_path, read_down
+from freesdn_agent.services.drops import dropped_path, read_dropped
+from freesdn_agent.utils.address_check import reachable_socket
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +52,23 @@ def main(argv: list[str] | None = None) -> int:
     reg.add_argument("--site-id", required=True, help="Site UUID to assign to (required)")
     reg.add_argument("--agent-type", default="site", help="Agent type (site, scanner, collector)")
     reg.add_argument("--description", default="", help="Agent description")
+    reg.add_argument(
+        "--allow-http",
+        action="store_true",
+        help=(
+            "Register over plain http:// (a lab or a trusted network only): the login "
+            "and the agent key travel in clear, and the release-signing key is not "
+            "taken from the server's answer (pass --release-key-sha256)"
+        ),
+    )
+    reg.add_argument(
+        "--release-key-sha256",
+        default=None,
+        help=(
+            "The release-signing key fingerprint to pin (64 hex characters, shown in "
+            "FreeSDN); checked against the one the server answers with"
+        ),
+    )
 
     # ---- daemon ----
     dm = sub.add_parser("daemon", help="Run the agent daemon")
@@ -83,7 +104,9 @@ def main(argv: list[str] | None = None) -> int:
     sched_sub.add_parser("list", help="List schedules at this site")
     sa = sched_sub.add_parser("add", help="Create a schedule")
     sa.add_argument("--name", required=True, help="Schedule name (unique per site)")
-    sa.add_argument("--cron", required=True, help="5-field cron expression, e.g. '0 */4 * * *'")
+    sa.add_argument(
+        "--cron", required=True, help="5-field cron expression in UTC, e.g. '0 */4 * * *'"
+    )
     sa.add_argument("--scan-type", default="quick",
                     help="quick|camera|voip|iot|port|windows|full (default: quick)")
     sa.add_argument("--targets", nargs="*", default=[],
@@ -141,35 +164,48 @@ def main(argv: list[str] | None = None) -> int:
 # register
 # -----------------------------------------------------------------
 
-def _describe_422(resp) -> str:
-    """Turn FastAPI's validation error body into one readable line.
-
-    ``{"detail":[{"type":"missing","loc":["body","site_id"],...}]}`` is not
-    something to put in front of an operator on the first command they run.
-    """
-    try:
-        detail = resp.json().get("detail")
-    except Exception:
-        return resp.text
-
-    if not isinstance(detail, list):
-        return str(detail)
-
-    parts = []
-    for item in detail:
-        if not isinstance(item, dict):
-            continue
-        field = ".".join(str(x) for x in item.get("loc", [])[1:]) or "request"
-        parts.append(f"{field}: {item.get('msg', 'invalid')}")
-    return "; ".join(parts) or resp.text
-
-
 def _cmd_register(args: argparse.Namespace) -> int:
     """Register this agent with the FreeSDN control plane."""
     import httpx
 
+    from freesdn_agent.api.client import describe_error
+
     server = args.server.rstrip("/")
     name = args.name or socket.gethostname()
+
+    # Over http:// the login, the agent key and the release-signing key fingerprint
+    # this step pins (the trust anchor for updates) could all be read or replaced on
+    # the way (security review 2026-12-12). https:// only, unless asked for.
+    from urllib.parse import urlsplit
+
+    scheme = urlsplit(server).scheme.lower()
+    if scheme not in ("https", "http"):
+        print("--server must be an https:// address.", file=sys.stderr)
+        return 1
+    from freesdn_agent.core.config import has_credentials
+
+    if has_credentials(server):
+        # It would be kept in the config file and the logs, and sent as Basic auth
+        # in place of the agent's own sign-in (security review 2026-12-12).
+        print(
+            "--server must not carry a user name or password; the agent signs in with "
+            "the login it asks for and then its own key.",
+            file=sys.stderr,
+        )
+        return 1
+    plain_http = scheme == "http"
+    if plain_http and not getattr(args, "allow_http", False):
+        print(
+            "Refusing to register over http://: the login and the agent key would travel "
+            "in clear. Use the server's https:// address, or --allow-http on a lab or "
+            "trusted network.",
+            file=sys.stderr,
+        )
+        return 1
+    given_fp = (getattr(args, "release_key_sha256", None) or "").strip().lower()
+    if given_fp and (len(given_fp) != 64 or any(c not in "0123456789abcdef" for c in given_fp)):
+        print("--release-key-sha256 must be 64 hex characters.", file=sys.stderr)
+        return 1
 
     print(f"Registering agent '{name}' with {server} …")
 
@@ -199,7 +235,7 @@ def _cmd_register(args: argparse.Namespace) -> int:
                 # A raw Pydantic error body is not an error message. Name the
                 # fields the server rejected instead.
                 print(
-                    f"Registration rejected by the server: {_describe_422(resp)}",
+                    f"Registration rejected by the server: {describe_error(resp)}",
                     file=sys.stderr,
                 )
                 return 1
@@ -213,13 +249,23 @@ def _cmd_register(args: argparse.Namespace) -> int:
 
         agent_id = data["agent_id"]
         agent_key = data["agent_key"]
-        ws_url = data.get("websocket_url", "")
+        named = data.get("websocket_url", "")
+        ws_url = reachable_socket(named, server)
+        if ws_url != named:
+            print(f"The server gave {named} as its address, which is this machine;")
+            print(f"using {ws_url} instead. Set PUBLIC_BASE_URL on the server.")
+        # An https:// server's socket is wss://: a ws:// address in its answer (a proxy
+        # that ends TLS reporting its own side) would send the agent key in clear.
+        if not plain_http and ws_url.lower().startswith("ws://"):
+            ws_url = "wss://" + ws_url[len("ws://") :]
+            print("The server answered with a ws:// socket address; using wss:// instead.")
 
         # Save to config
         config = get_config()
         config.daemon.agent_id = agent_id
         config.daemon.server_url = server
         config.daemon.websocket_url = ws_url
+        config.daemon.registered_websocket_url = ws_url
         config.daemon.site_id = args.site_id
         config.save()
 
@@ -230,7 +276,26 @@ def _cmd_register(args: argparse.Namespace) -> int:
         # the key from the update feed on first contact proves nothing: a
         # compromised backend would serve its own key alongside its own binary
         # and signature. Without this pin the updater fails closed.
-        release_fp = data.get("release_key_sha256", "")
+        release_fp = str(data.get("release_key_sha256", "") or "").strip().lower()
+        not_pinned_said = False
+        if given_fp and release_fp and release_fp != given_fp:
+            print(
+                "WARNING: the server's release-signing key differs from --release-key-sha256; "
+                "nothing is pinned and automatic updates will refuse to run. Check which "
+                "server this is.",
+                file=sys.stderr,
+            )
+            release_fp, not_pinned_said = "", True
+        elif given_fp:
+            release_fp = given_fp
+        elif plain_http and release_fp:
+            print(
+                "WARNING: registered over http://, so the release-signing key in the answer "
+                "is not pinned; automatic updates will refuse to run until it is (register "
+                "again with --release-key-sha256, or set release_public_key_sha256).",
+                file=sys.stderr,
+            )
+            release_fp, not_pinned_said = "", True
         if release_fp:
             from freesdn_agent.services.updater import UpdaterService
 
@@ -242,7 +307,7 @@ def _cmd_register(args: argparse.Namespace) -> int:
                     "updates will refuse to run until this is fixed.",
                     file=sys.stderr,
                 )
-        else:
+        elif not not_pinned_said:
             print(
                 "WARNING: the server returned no release-signing key fingerprint; "
                 "automatic updates will refuse to run. Upgrade the backend or set "
@@ -250,14 +315,25 @@ def _cmd_register(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
 
-        # Save agent key to keyring
+        # Save the agent key: the OS keyring, or on a server that has none, a file
+        # only this account can read (core/agent_key.py). Never print it: it used to
+        # go to stdout here (terminal scrollback, CI logs) and the daemon could not
+        # read it from there anyway.
         try:
-            import keyring
-            keyring.set_password("FreeSDN Agent", f"agent_key:{agent_id}", agent_key)
-            print("Agent key stored in system keyring.")
+            where = agent_key_store.store(agent_id, agent_key)
         except Exception as e:
-            print(f"WARNING: Could not store key in keyring ({e}).")
-            print(f"Agent key (save this!): {agent_key}")
+            print(f"ERROR: could not save the agent key ({e}).", file=sys.stderr)
+            print(
+                "The server has registered this agent, but it cannot connect without "
+                "its key. Delete it in FreeSDN (Agents) and register again once this "
+                "is fixed.",
+                file=sys.stderr,
+            )
+            return 1
+        if where == agent_key_store.KEYRING:
+            print("Agent key stored in system keyring.")
+        else:
+            print(f"Agent key stored in {where} (no system keyring here; only this account can read it).")
 
         print()
         print("Registration successful!")
@@ -330,13 +406,37 @@ def _cmd_status(args: argparse.Namespace) -> int:
     print(f"  Heartbeat: every {d.heartbeat_interval}s")
     print(f"  Log level: {d.log_level}")
 
-    # Check keyring
+    # Where the agent key is (never the key itself)
     try:
-        import keyring
-        key = keyring.get_password("FreeSDN Agent", f"agent_key:{d.agent_id}")
-        print(f"  Key:       {'Stored in keyring' if key else 'NOT FOUND in keyring'}")
-    except Exception:
-        print("  Key:       keyring unavailable")
+        _key, source = agent_key_store.load_with_source(d.agent_id)
+    except agent_key_store.AgentKeyFileUnsafe as e:
+        print(f"  Key:       UNSAFE: {e}")
+    else:
+        if source == agent_key_store.KEYRING:
+            print("  Key:       Stored in keyring")
+        elif source:
+            print(f"  Key:       Stored in key file {source}")
+        else:
+            print("  Key:       NOT FOUND (keyring or key file)")
+
+    # What the running agent did not pass on (E1130)
+    dropped = read_dropped(dropped_path(Config.get_config_dir()))
+    if dropped:
+        print()
+        print(
+            f"  Not sent to the server since the agent started ({dropped['since']}, "
+            f"counted until {dropped['last']}), more than it takes:"
+        )
+        for what, count in sorted(dropped["dropped"].items()):
+            print(f"    - {count} {what}")
+
+    # What the running agent should listen for and does not
+    down = read_down(down_path(Config.get_config_dir()))
+    if down:
+        print()
+        print("  Listeners that do not run:")
+        for row in down:
+            print(f"    - {row['name']}: {row['reason']}, since {row['since']}")
 
     # Show schedules
     if config.schedules:
@@ -344,7 +444,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         print("  Scheduled scans:")
         for sched in config.schedules:
             status = "enabled" if sched.enabled else "disabled"
-            print(f"    - {sched.name}: {sched.scan_type} [{sched.cron}] ({status})")
+            print(f"    - {sched.name}: {sched.scan_type} [{sched.cron} UTC] ({status})")
 
     return 0
 
@@ -355,7 +455,14 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 def _cmd_scan(args: argparse.Namespace) -> int:
     """Run an ad-hoc local scan."""
-    from freesdn_agent.services.async_scan_manager import AsyncScanManager, ScanJob, ScanType
+    from freesdn_agent.services.async_scan_manager import (
+        AsyncScanManager,
+        ScanIncomplete,
+        ScanJob,
+        ScanType,
+    )
+    from freesdn_agent.utils.netiface import interfaces_for_targets, lan_interfaces
+    from freesdn_agent.utils.targets import TargetError
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
@@ -366,19 +473,15 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         print(f"Available: {', '.join(t.value for t in ScanType)}")
         return 1
 
-    # Auto-detect interfaces if not specified
-    interfaces = []
+    # Auto-detect interfaces if not specified, as a scan from the server does: the ones
+    # the targets are on, or every real LAN. Every interface with an address meant a scan
+    # of docker0's /16 as well.
     if args.interface:
         interfaces = [args.interface]
+    elif args.targets:
+        interfaces = interfaces_for_targets(args.targets) or [""]
     else:
-        try:
-            import netifaces
-            for iface in netifaces.interfaces():
-                addrs = netifaces.ifaddresses(iface).get(netifaces.AF_INET, [])
-                if any(not a.get("addr", "").startswith("127.") for a in addrs):
-                    interfaces.append(iface)
-        except ImportError:
-            interfaces = ["eth0"]
+        interfaces = lan_interfaces()
 
     if not interfaces:
         print("No network interfaces detected.")
@@ -398,14 +501,25 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         vendor = result.vendor or ""
         print(f"  Found: {result.ip_address:16s}  {mac:18s}  {vendor:20s}  {host}")
 
-    print(f"Running {scan_type.value} scan on {', '.join(interfaces)} …")
+    where = ", ".join(filter(None, interfaces)) or "the network"
+    print(f"Running {scan_type.value} scan on {where} …")
     print()
 
-    results = asyncio.run(manager.run_scan(job, on_device=on_device))
+    try:
+        results = asyncio.run(manager.run_scan(job, on_device=on_device))
+    except TargetError as exc:
+        print(f"Nothing scanned. {exc}")
+        return 1
+    except ScanIncomplete as exc:
+        print()
+        print(f"Scan not complete: {exc}")
+        print(f"{len(exc.results)} device(s) found.")
+        return 1
+    finally:
+        manager.shutdown()
 
     print()
     print(f"Scan complete: {len(results)} device(s) found.")
-    manager.shutdown()
     return 0
 
 
@@ -424,18 +538,15 @@ def _cmd_unregister(args: argparse.Namespace) -> int:
 
     agent_id = d.agent_id
 
-    # Clear keyring
-    try:
-        import keyring
-        keyring.delete_password("FreeSDN Agent", f"agent_key:{agent_id}")
-        print("Agent key removed from keyring.")
-    except Exception:
-        pass
+    # Clear the key from the keyring and the key file
+    for where in agent_key_store.delete(agent_id):
+        print(f"Agent key removed from {where}.")
 
     # Clear config
     config.daemon.agent_id = ""
     config.daemon.server_url = ""
     config.daemon.websocket_url = ""
+    config.daemon.registered_websocket_url = ""
     config.daemon.site_id = ""
     config.save()
 
@@ -481,6 +592,27 @@ def _read_credentials(what: str = "FreeSDN") -> tuple[str, str] | None:
     return email, password
 
 
+def _token_for_code(client, challenge: str) -> str | None:
+    """The token of a login whose account has a second factor, asked for at the terminal."""
+    from freesdn_agent.api.client import answer_challenge
+    from freesdn_agent.core.exceptions import AuthenticationError
+
+    if not sys.stdin.isatty():
+        print(
+            "This account has a second factor, and its code can only be entered in a "
+            "terminal. Run this from one, or use an account without a second factor.",
+            file=sys.stderr,
+        )
+        return None
+    for _attempt in range(3):
+        code = input("Code from your authenticator app, or a recovery code: ")
+        try:
+            return answer_challenge(client, challenge, code).access_token
+        except AuthenticationError as exc:
+            print(f"Login failed: {exc}", file=sys.stderr)
+    return None
+
+
 def _login(server: str):
     """Login + return (httpx.Client, headers) for authenticated REST calls.
 
@@ -522,6 +654,22 @@ def _login(server: str):
         client.close()
         print(f"Login transport error: {exc}", file=sys.stderr)
         return None
+    if resp.status_code == 400:
+        from freesdn_agent.api.client import second_factor_challenge
+
+        try:
+            challenge = second_factor_challenge(client, email, password)
+            token = _token_for_code(client, challenge) if challenge else None
+        except httpx.HTTPError as exc:
+            client.close()
+            print(f"Login transport error: {exc}", file=sys.stderr)
+            return None
+        if token:
+            client.cookies.clear()
+            return client, {"Authorization": f"Bearer {token}"}
+        if challenge:
+            client.close()
+            return None
     if resp.status_code != 200:
         client.close()
         print(f"Login failed: {resp.status_code} — {resp.text}", file=sys.stderr)
@@ -604,14 +752,22 @@ def _cmd_list_discovered(args: argparse.Namespace) -> int:
 # adopt
 # -----------------------------------------------------------------
 
+def _print_left_out(hosts: list[tuple[str, str]]) -> None:
+    """The hosts that ``adopt all`` makes no device of, and why."""
+    for ip, why in hosts:
+        print(f"  - {ip:<16}  left out: {why}")
+
+
 def _cmd_adopt(args: argparse.Namespace) -> int:
-    """Adopt one or more discovered hosts via /discovery/adopt/bulk.
+    """Adopt the discovered hosts that are named, or all of them.
 
     Usage forms:
         freesdn-agent adopt 192.168.1.1 192.168.1.150
         freesdn-agent adopt all
         freesdn-agent adopt 192.168.1.150 --driver mikrotik_routeros
     """
+    from freesdn_agent.api.client import adopt_one_by_one
+
     config = get_config()
     server = (config.daemon.server_url or "").rstrip("/")
     site_id = args.site_id or config.daemon.site_id
@@ -641,8 +797,22 @@ def _cmd_adopt(args: argparse.Namespace) -> int:
         all_rows = resp.json() or []
 
         target_ips = [ip.lower() for ip in args.ips]
-        if target_ips == ["all"]:
-            picked = all_rows
+        everything = target_ips == ["all"]
+        left_out: list[tuple[str, str]] = []
+        if everything:
+            # Every new host. Whether one that was seen at the address of a device is that
+            # device or another machine only the user knows.
+            picked = []
+            for r in all_rows:
+                device_id = r.get("adopted_device_id")
+                if device_id and (r.get("known_as") or {}).get("ref_id") != device_id:
+                    why = (
+                        f"it may be the device {device_id} at a new address. If it is another "
+                        "machine, adopt it by its address"
+                    )
+                    left_out.append((r["ip_address"], why))
+                else:
+                    picked.append(r)
         else:
             ip_set = set(target_ips)
             picked = [r for r in all_rows if r.get("ip_address", "").lower() in ip_set]
@@ -652,6 +822,7 @@ def _cmd_adopt(args: argparse.Namespace) -> int:
 
         if not picked:
             print("Nothing to adopt.")
+            _print_left_out(left_out)
             return 0
 
         # Bulk endpoint caps at 100; split if needed.
@@ -681,21 +852,37 @@ def _cmd_adopt(args: argparse.Namespace) -> int:
                 print(_json.dumps({"devices": payload}, indent=2))
                 continue
 
-            resp = client.post(
-                "/api/v1/discovery/adopt/bulk",
-                json={"devices": payload},
-                headers=headers,
-            )
-            if resp.status_code != 200:
-                print(f"Adopt batch failed: {resp.status_code} — {resp.text}")
-                return 1
-            data = resp.json()
+            if everything:
+                resp = client.post(
+                    "/api/v1/discovery/adopt/bulk",
+                    json={"devices": payload},
+                    headers=headers,
+                )
+                if resp.status_code != 200:
+                    print(f"Adopt batch failed: {resp.status_code}: {resp.text}")
+                    return 1
+                data = resp.json()
+            else:
+                data = adopt_one_by_one(client, headers, payload)
             total_succ += data.get("succeeded", 0)
             total_fail += data.get("failed", 0)
-            all_results.extend(data.get("results", []))
+            # The results have the order of the request.
+            for r, result in zip(chunk, data.get("results", []), strict=False):
+                known = r.get("known_as") or {}
+                if (
+                    everything
+                    and result.get("status") != "adopted"
+                    and known.get("ref_type") == "device"
+                ):
+                    # It is a device already, so it is no new host that failed.
+                    total_fail -= 1
+                    left_out.append((r["ip_address"], result.get("error", "already a device")))
+                else:
+                    all_results.append(result)
 
         if args.dry_run:
             print(f"(dry-run, no submit) {len(picked)} entries would be adopted.")
+            _print_left_out(left_out)
             return 0
 
         print()
@@ -709,8 +896,12 @@ def _cmd_adopt(args: argparse.Namespace) -> int:
                 print(
                     f"  ✗ {r.get('ip_address'):<16}  {r.get('error', 'unknown error')}"
                 )
+        _print_left_out(left_out)
         print()
-        print(f"Adoption complete: {total_succ}/{len(picked)} succeeded, {total_fail} failed.")
+        print(
+            f"Adoption complete: {total_succ}/{len(picked)} succeeded, {total_fail} failed"
+            + (f", {len(left_out)} left out." if left_out else ".")
+        )
         return 0 if total_fail == 0 else 2
     finally:
         client.close()
@@ -756,7 +947,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
             if not rows:
                 print("(no schedules)")
                 return 0
-            print(f"{'NAME':<24} {'CRON':<20} {'TYPE':<10} {'TARGETS'}")
+            print(f"{'NAME':<24} {'CRON (UTC)':<20} {'TYPE':<10} {'TARGETS'}")
             print("-" * 100)
             for r in rows:
                 tgt = ",".join(r.get("targets") or [])[:40]
@@ -789,7 +980,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
                 return 1
             data = resp.json()
             print(f"Created schedule {data['id']}")
-            print(f"  name: {data['name']}  cron: {data['cron']}  type: {data['scan_type']}")
+            print(f"  name: {data['name']}  cron: {data['cron']} (UTC)  type: {data['scan_type']}")
             return 0
 
         elif sub_cmd == "remove":

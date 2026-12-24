@@ -82,8 +82,8 @@ def parse_target_spec(text: str) -> tuple[list[str], list[str], list[str]]:
     errors: list[str] = []
 
     for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
+        line = raw_line.partition("#")[0].strip()  # The box's own example has notes behind
+        if not line:
             continue
 
         is_exclude = False
@@ -515,13 +515,13 @@ class MultiTargetSelector(QFrame):
 
     def get_targets(self) -> list[str]:
         includes, excludes = self._collect_targets_and_excludes()
-        if includes:
-            return includes + [f"!{e}" for e in excludes]
-        return [
-            iface["network"]
-            for iface in self._checked_interfaces()
-            if not iface["network"].endswith("/32")
-        ]
+        if not includes:
+            includes = [
+                iface["network"]
+                for iface in self._checked_interfaces()
+                if not iface["network"].endswith("/32")
+            ]
+        return includes + [f"!{e}" for e in excludes]
 
     def get_excludes(self) -> list[str]:
         _, excludes = self._collect_targets_and_excludes()

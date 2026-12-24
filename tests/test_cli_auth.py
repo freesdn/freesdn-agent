@@ -43,6 +43,7 @@ import sys
 import httpx
 import pytest
 
+from freesdn_agent.api.client import describe_error
 from freesdn_agent.daemon import cli
 
 # ── credentials ─────────────────────────────────────────────────
@@ -316,7 +317,7 @@ def test_a_422_is_reported_as_the_field_that_was_rejected():
                 ]
             }
 
-    described = cli._describe_422(_Resp())
+    described = describe_error(_Resp())
 
     assert "site_id" in described
     assert "Field required" in described
@@ -386,3 +387,103 @@ class _StubConfig:
 
     def save(self):
         return None
+
+
+# ── adopt all ───────────────────────────────────────────────────
+
+NEW, MOVED, KNOWN, PERHAPS = "192.0.2.1", "192.0.2.77", "192.0.2.10", "192.0.2.78"
+
+
+def _host(ip: str, **more) -> dict:
+    return {"ip_address": ip, "adopted_device_id": None, "known_as": None, **more}
+
+
+class _Server:
+    """Adopts what is no device yet: many hosts in the order asked, or a single one."""
+
+    def __init__(self, refuses: set[str]):
+        self.refuses, self.asked, self.single = refuses, [], []
+
+    def get(self, url, params=None, headers=None):
+        camera = {"ref_type": "device", "ref_id": "d1", "ip_address": KNOWN}
+        return _answer([
+            _host(MOVED, adopted_device_id="d1", known_as=camera),
+            _host(NEW),
+            _host(KNOWN, known_as=camera),
+            _host(PERHAPS, adopted_device_id="d2"),
+        ])
+
+    def post(self, url, json=None, headers=None):
+        if url.endswith("/discovery/adopt"):
+            self.asked.append(ip := json["ip_address"])
+            self.single.append(ip)
+            if ip in self.refuses:
+                return httpx.Response(409, json={"detail": f"refused {ip}"})
+            return _answer({"device_id": "d9", "name": "x", "status": "online", "driver_id": "g"})
+        self.asked = [device["ip_address"] for device in json["devices"]]
+        results = [
+            {"ip_address": ip, "status": "failed", "error": f"refused {ip}"}
+            if ip in self.refuses
+            else {"ip_address": ip, "status": "adopted", "device_id": "d9"}
+            for ip in self.asked
+        ]
+        failed = len(self.refuses & set(self.asked))
+        return _answer({"succeeded": len(results) - failed, "failed": failed, "results": results})
+
+    def close(self):
+        pass
+
+
+def _answer(body):
+    return httpx.Response(200, json=body)
+
+
+def _adopt(monkeypatch, *ips: str, refuses=(MOVED, KNOWN)) -> tuple[int, _Server]:
+    config, server = _StubConfig(), _Server(set(refuses))
+    monkeypatch.setattr(config.daemon, "server_url", "https://freesdn.example.com", raising=False)
+    monkeypatch.setattr(config.daemon, "site_id", "s1", raising=False)
+    monkeypatch.setattr(cli, "get_config", lambda: config)
+    monkeypatch.setattr(cli, "_login_interactive", lambda url: (server, {}))
+    return cli.main(["adopt", *ips]), server
+
+
+def test_adopting_all_leaves_out_what_is_a_device_already(monkeypatch, capsys):
+    """A device that was seen at another address is a host of its own, and no second device
+    can be made of it: every "adopt all" failed from then on."""
+    code, server = _adopt(monkeypatch, "all")
+
+    said = capsys.readouterr().out
+    assert code == 0
+    for ip in (MOVED, KNOWN):
+        (line,) = [line for line in said.splitlines() if f"- {ip}" in line]
+        assert line.endswith(f"left out: refused {ip}")
+    assert "1/3 succeeded, 0 failed, 3 left out." in said
+
+
+def test_adopting_all_does_not_decide_which_machine_a_host_is(monkeypatch, capsys):
+    """It was seen at the address of a device, and is seen elsewhere now."""
+    _code, server = _adopt(monkeypatch, "all")
+    assert server.asked == [MOVED, NEW, KNOWN]
+    assert "it may be the device d2" in capsys.readouterr().out
+
+    code, server = _adopt(monkeypatch, PERHAPS)
+    assert (code, server.asked) == (0, [PERHAPS])
+
+
+def test_a_host_that_is_named_is_adopted_by_itself(monkeypatch, capsys):
+    """The server adopts one that may be a known device at a new address only alone."""
+    code, server = _adopt(monkeypatch, PERHAPS, NEW, MOVED)
+
+    assert (code, sorted(server.single)) == (2, sorted([PERHAPS, NEW, MOVED]))
+    said = capsys.readouterr().out
+    assert "device_id=d9" in said and f"refused {MOVED}" in said
+    assert "2/3 succeeded, 1 failed." in said
+
+
+@pytest.mark.parametrize(("ips", "refuses"), [(["all"], [NEW]), ([MOVED], [MOVED])])
+def test_a_host_that_cannot_be_adopted_is_a_failure(monkeypatch, capsys, ips, refuses):
+    """A new one, or one that was named."""
+    code, _server = _adopt(monkeypatch, *ips, refuses=refuses)
+
+    assert code == 2
+    assert f"refused {refuses[0]}" in capsys.readouterr().out

@@ -11,7 +11,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from freesdn_agent.scanners.base import BaseScanner, DeviceType, ScanProgress, ScanResult
+from freesdn_agent.scanners.base import (
+    BaseScanner,
+    DeviceType,
+    ScanProgress,
+    ScanResult,
+    plain_text,
+    probe_each,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -217,53 +224,64 @@ class TCPPortScanner(BaseScanner):
                 devices_found=0,
             ))
 
-        for target in targets:
-            if self._cancelled:
-                logger.info("Port scan cancelled")
-                break
+        # As many hosts at a time as keep the open connections at ``concurrency``. One
+        # after the other, the silent addresses of a /24 alone took a quarter of an hour.
+        at_once = max(1, self.concurrency // max(1, total_ports))
+        with ThreadPoolExecutor(max_workers=at_once) as executor:
+            for (target,), future in probe_each(
+                executor, self._scan_host, ((ip,) for ip in targets), at_once
+            ):
+                host_result = future.result()
+                completed_checks += total_ports
 
-            # Scan all ports for this host
-            host_result = self._scan_host(target)
-            completed_checks += total_ports
+                if progress_callback:
+                    elapsed = (datetime.now() - start_time).total_seconds()
+                    progress_callback(ScanProgress(
+                        scanner_name=self.SCANNER_NAME,
+                        status="running",
+                        progress=(completed_checks / total_checks) * 100,
+                        current_target=target,
+                        devices_found=devices_found,
+                        elapsed_seconds=elapsed,
+                    ))
 
-            if progress_callback:
-                elapsed = (datetime.now() - start_time).total_seconds()
-                progress_callback(ScanProgress(
-                    scanner_name=self.SCANNER_NAME,
-                    status="running",
-                    progress=(completed_checks / total_checks) * 100,
-                    current_target=target,
-                    devices_found=devices_found,
-                    elapsed_seconds=elapsed,
-                ))
+                # Only yield results for hosts with open ports
+                if host_result.open_ports:
+                    devices_found += 1
 
-            # Only yield results for hosts with open ports
-            if host_result.open_ports:
-                devices_found += 1
+                    # Convert to ScanResult
+                    device_type = self._classify_device(host_result)
 
-                # Convert to ScanResult
-                device_type = self._classify_device(host_result)
-
-                yield ScanResult(
-                    ip_address=target,
-                    device_type=device_type,
-                    discovered_by=self.SCANNER_NAME,
-                    discovered_at=datetime.utcnow(),
-                    http_port=self._get_http_port(host_result),
-                    https_port=self._get_https_port(host_result),
-                    extra={
-                        "open_ports": [
-                            {
-                                "port": p.port,
-                                "service": p.service,
-                                "service_name": p.service_name,
-                                "banner": p.banner,
-                            }
+                    yield ScanResult(
+                        ip_address=target,
+                        device_type=device_type,
+                        discovered_by=self.SCANNER_NAME,
+                        discovered_at=datetime.utcnow(),
+                        http_port=self._get_http_port(host_result),
+                        https_port=self._get_https_port(host_result),
+                        open_ports=sorted(p.port for p in host_result.open_ports),
+                        services={
+                            p.service: p.banner or p.service_name
                             for p in host_result.open_ports
-                        ],
-                        "scan_time_ms": host_result.scan_time_ms,
-                    },
-                )
+                            if p.service
+                        },
+                        extra={
+                            "open_ports": [
+                                {
+                                    "port": p.port,
+                                    "service": p.service,
+                                    "service_name": p.service_name,
+                                    "banner": p.banner,
+                                }
+                                for p in host_result.open_ports
+                            ],
+                            "scan_time_ms": host_result.scan_time_ms,
+                        },
+                    )
+
+                if self._cancelled:
+                    logger.info("Port scan cancelled")
+                    break
 
         if progress_callback:
             elapsed = (datetime.now() - start_time).total_seconds()
@@ -403,7 +421,10 @@ class TCPPortScanner(BaseScanner):
             if banner:
                 # Clean up and decode
                 try:
-                    banner_str = banner.decode('utf-8', errors='ignore').strip()
+                    if banner.startswith(b"SSH-"):
+                        # The version line; the key exchange may follow it at once.
+                        banner = banner.splitlines()[0]
+                    banner_str = plain_text(banner.decode('utf-8', errors='ignore')).strip()
                     # Limit length
                     return banner_str[:500] if banner_str else None
                 except Exception:

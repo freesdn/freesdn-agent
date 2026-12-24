@@ -61,14 +61,26 @@ jobs:
       - name: Extract version from tag
         id: version
         shell: bash
+        # The tag and the dispatch input are text from outside: they reach the
+        # shell through the environment, never spliced into this script, and only
+        # a plain version goes on (security review 2026-12-12).
+        env:
+          RAW_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="${RAW_TAG}"
           # A qualification push builds from a branch, so it takes the version
           # the source declares. A tag push or a manual run keeps the tag's.
-          if [ "${{ github.ref_type }}" = branch ] && [ -z "${{ github.event.inputs.tag }}" ]; then
+          if [ "${REF_TYPE}" = branch ] && [ -z "${INPUT_TAG}" ]; then
             TAG="v$(grep -m1 -E '^version = "' pyproject.toml | cut -d'"' -f2)"
           fi
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          VERSION="${TAG#v}"
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::the tag is not a release version (vX.Y.Z or vX.Y.Z-pre)"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       # install from the hash-pinned release manifest so that
       # every package pulled at build time is reproducible and supply-chain safe.
@@ -78,6 +90,11 @@ jobs:
       # version + sha256. `--require-hashes` below makes pip verify each downloaded
       # wheel/sdist against those hashes and refuse anything unpinned or altered.
       # Regenerate the lock before bumping any dependency (see the file header).
+      # The installer is the pip setup-python bundles with the pinned Python. It
+      # is NOT upgraded first: `pip install --upgrade pip` fetched whatever PyPI
+      # called latest, unhashed, and ran it before any hash was checked, in the
+      # job that builds the released binaries. qualification-companions.yml
+      # installs these same manifests with the bundled pip.
       - name: Refresh Linux TLS runtime before bundling
         if: runner.os == 'Linux'
         run: |
@@ -88,16 +105,14 @@ jobs:
         if: matrix.type == 'daemon'
         working-directory: .
         run: |
-          python -m pip install --upgrade pip
-          pip install --require-hashes -r requirements-daemon-release.txt
+          python -m pip install --require-hashes -r requirements-daemon-release.txt
           python -c "import importlib.util; assert importlib.util.find_spec('PySide6') is None"
 
       - name: Install dependencies (desktop)
         if: matrix.type == 'desktop'
         working-directory: .
         run: |
-          python -m pip install --upgrade pip
-          pip install --require-hashes -r requirements-release.txt
+          python -m pip install --require-hashes -r requirements-release.txt
 
       # NOTE: Npcap is NOT installed here. It is a RUNTIME dependency — scapy
       # loads wpcap.dll on the end user's Windows host for raw-socket L2/L3
@@ -169,14 +184,26 @@ jobs:
 
       - name: Extract version
         id: version
+        # The tag and the dispatch input are text from outside: they reach the
+        # shell through the environment, never spliced into this script, and only
+        # a plain version goes on (security review 2026-12-12).
+        env:
+          RAW_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="${RAW_TAG}"
           # A qualification push builds from a branch, so it takes the version
           # the source declares. A tag push or a manual run keeps the tag's.
-          if [ "${{ github.ref_type }}" = branch ] && [ -z "${{ github.event.inputs.tag }}" ]; then
+          if [ "${REF_TYPE}" = branch ] && [ -z "${INPUT_TAG}" ]; then
             TAG="v$(grep -m1 -E '^version = "' pyproject.toml | cut -d'"' -f2)"
           fi
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          VERSION="${TAG#v}"
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::the tag is not a release version (vX.Y.Z or vX.Y.Z-pre)"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Download all artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
@@ -220,14 +247,26 @@ jobs:
 
       - name: Extract version
         id: version
+        # The tag and the dispatch input are text from outside: they reach the
+        # shell through the environment, never spliced into this script, and only
+        # a plain version goes on (security review 2026-12-12).
+        env:
+          RAW_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="${RAW_TAG}"
           # A qualification push builds from a branch, so it takes the version
           # the source declares. A tag push or a manual run keeps the tag's.
-          if [ "${{ github.ref_type }}" = branch ] && [ -z "${{ github.event.inputs.tag }}" ]; then
+          if [ "${REF_TYPE}" = branch ] && [ -z "${INPUT_TAG}" ]; then
             TAG="v$(grep -m1 -E '^version = "' pyproject.toml | cut -d'"' -f2)"
           fi
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          VERSION="${TAG#v}"
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::the tag is not a release version (vX.Y.Z or vX.Y.Z-pre)"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Generate SBOM with syft
         uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c  # v0.24.3
@@ -250,8 +289,16 @@ jobs:
     needs: [build, package, sbom]
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
+    # Any v* tag published a release at once, with no one approving it (security
+    # review 2026-12-12). The job runs in its own environment, where required
+    # reviewers can be set, and makes a draft that a maintainer publishes.
+    environment: agent-release
     permissions:
       contents: write
+      # Only this job: the attestation step below signs with the job's OIDC
+      # identity (keyless, no stored key) and stores the attestations.
+      id-token: write
+      attestations: write
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -260,9 +307,21 @@ jobs:
 
       - name: Extract version
         id: version
+        # The tag and the dispatch input are text from outside: they reach the
+        # shell through the environment, never spliced into this script, and only
+        # a plain version goes on (security review 2026-12-12).
+        env:
+          RAW_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          TAG="${RAW_TAG}"
+          VERSION="${TAG#v}"
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::the tag is not a release version (vX.Y.Z or vX.Y.Z-pre)"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Download all artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
@@ -303,6 +362,17 @@ jobs:
         working-directory: release
         run: sha256sum * > SHA256SUMS.txt
 
+      # A checksum on the same page as its file proves no corruption, not who
+      # built it. Each file published below, SHA256SUMS.txt included, gets a
+      # build provenance attestation: signed through Sigstore with this job's
+      # OIDC identity, it says this repository's release workflow built it at
+      # this commit. Check one with
+      # `gh attestation verify <file> --repo freesdn/freesdn-agent`.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: 'release/*'
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3.0.4
         with:
@@ -322,20 +392,31 @@ jobs:
             ```bash
             # Linux
             sudo dpkg -i freesdn-agent_${{ steps.version.outputs.version }}_amd64.deb
-            # Provision an unlocked Secret Service for the freesdn-agent user,
-            # register as that user, and approve it in the UI (see DEPLOYMENT.md).
+            # Register as the service's account; its key is kept in agent.key, mode 600
+            # (<SITE-UUID>: open the site in FreeSDN and take it from the address bar)
+            sudo -u freesdn-agent env XDG_CONFIG_HOME=/opt/freesdn-agent/config /opt/freesdn-agent/bin/freesdn-agent register --server https://your-freesdn.com --site-id <SITE-UUID> --name "DC Agent"
+            # Approve the agent in the UI
             sudo systemctl enable --now freesdn-agent
 
             # Windows (run as Administrator)
-            freesdn-agent.exe register --server https://your-freesdn.com
-            freesdn-agent.exe daemon
+            # (<SITE-UUID>: open the site in FreeSDN and take it from the address bar)
+            .\win64-freesdn-agent.exe register --server https://your-freesdn.com --site-id <SITE-UUID> --name "Office Agent"
+            # Approve the agent in the UI
+            .\win64-freesdn-agent.exe daemon
             ```
 
             ### Verification
 
-            All binaries include SHA-256 checksums. Verify with:
+            Every file has a SHA-256 checksum in `SHA256SUMS.txt`:
             ```bash
             sha256sum -c SHA256SUMS.txt
+            ```
+
+            Every file also has a GitHub build provenance attestation, which
+            shows that this repository's release workflow built it. Check a
+            download with the GitHub CLI:
+            ```bash
+            gh attestation verify linux-amd64-freesdn-agent --repo ${{ github.repository }}
             ```
 
             ### Software Bill of Materials
@@ -344,133 +425,9 @@ jobs:
             contains the SPDX 2.x SBOM for the Python dependency tree
             used to build this release. Generated by syft.
           files: release/*
-          draft: false
+          draft: true
           prerelease: ${{ contains(steps.version.outputs.version, '-') }}
 
-  # ==========================================================================
-  # Push release metadata to FreeSDN backend (optional)
-  # ==========================================================================
-  #
-  # Posts the real per-binary checksum + size from the artifacts to the
-  # backend's POST /api/v1/agents/downloads/releases endpoint so that
-  # /downloads/page and the agent's /updates/check return correct data.
-  # The agent's UpdaterService aborts on any checksum mismatch, so a
-  # placeholder zero hash here would make every auto-update fail.
-  publish-metadata:
-    name: Publish to FreeSDN
-    needs: release
-    runs-on: ubuntu-22.04
-    if: ${{ vars.FREESDN_SERVER_URL != '' }}
-
-    steps:
-      - name: Extract version
-        id: version
-        run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-
-      - name: Download release artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          path: artifacts/
-          merge-multiple: false
-
-      - name: Flatten artifacts (mirror release job)
-        id: assemble
-        run: |
-          mkdir -p release
-          for dir in artifacts/*/; do
-            dirname=$(basename "$dir")
-            for f in "$dir"*; do
-              [ -f "$f" ] || continue
-              fname=$(basename "$f")
-              case "$dirname" in
-                *Linux*)   prefix="linux-amd64" ;;
-                *Windows*) prefix="win64" ;;
-                *macOS*)   prefix="macos" ;;
-                *)         prefix="" ;;
-              esac
-              if [ -n "$prefix" ]; then
-                cp "$f" "release/${prefix}-${fname}"
-              else
-                cp "$f" "release/${fname}"
-              fi
-            done
-          done
-          ls -la release/
-
-      - name: Publish release metadata
-        env:
-          SERVER_URL: ${{ vars.FREESDN_SERVER_URL }}
-          API_TOKEN: ${{ secrets.FREESDN_API_TOKEN }}
-          VERSION: ${{ steps.version.outputs.version }}
-          REPO: ${{ github.repository }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -z "${API_TOKEN}" ]; then
-            echo "::error::FREESDN_API_TOKEN secret is not set"
-            exit 1
-          fi
-
-          # filename pattern per (platform, agent_type) in the release/ dir
-          # (matches the prepare-release-assets step above).
-          declare -A FILE_MAP=(
-            ["windows/daemon"]="win64-freesdn-agent.exe"
-            ["windows/desktop"]="win64-freesdn-agent-gui.exe"
-            ["linux/daemon"]="linux-amd64-freesdn-agent"
-            ["linux/desktop"]="linux-amd64-freesdn-agent-gui"
-            ["macos/daemon"]="macos-freesdn-agent"
-          )
-
-          base_url="https://github.com/${REPO}/releases/download/v${VERSION}"
-          failures=0
-
-          for key in "${!FILE_MAP[@]}"; do
-            platform="${key%/*}"
-            agent_type="${key#*/}"
-            fname="${FILE_MAP[$key]}"
-            path="release/${fname}"
-
-            if [ ! -f "$path" ]; then
-              echo "::warning::missing artifact for ${platform}/${agent_type} (expected $path) - skipping"
-              continue
-            fi
-
-            sha=$(sha256sum "$path" | cut -d' ' -f1)
-            size=$(stat -c%s "$path")
-            url="${base_url}/${fname}"
-
-            payload=$(jq -nc \
-              --arg v   "${VERSION}" \
-              --arg p   "${platform}" \
-              --arg t   "${agent_type}" \
-              --arg u   "${url}" \
-              --arg sha "${sha}" \
-              --argjson sz "${size}" \
-              '{
-                version: $v,
-                platform: $p,
-                agent_type: $t,
-                download_url: $u,
-                checksum_sha256: $sha,
-                file_size: $sz,
-                release_notes: ("Agent v" + $v),
-                is_prerelease: (($v | contains("-")))
-              }')
-
-            echo "→ ${platform}/${agent_type}: ${url} (${size} bytes, sha=${sha:0:12}…)"
-            if ! curl -fS -X POST "${SERVER_URL}/api/v1/agents/downloads/releases" \
-                  -H "Authorization: Bearer ${API_TOKEN}" \
-                  -H "Content-Type: application/json" \
-                  --data "${payload}"; then
-              echo "::error::Publish failed for ${platform}/${agent_type}"
-              failures=$((failures + 1))
-            fi
-            echo
-          done
-
-          if [ "${failures}" -gt 0 ]; then
-            echo "::error::${failures} publish(es) failed"
-            exit 1
-          fi
+  # No job posts a release to a FreeSDN server: the one-step endpoint it used is
+  # retired (410). An operator adds a release through the release-operation
+  # workflow, which checks the digest they declare against the bytes.

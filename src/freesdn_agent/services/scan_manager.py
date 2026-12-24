@@ -12,7 +12,9 @@ from PySide6.QtCore import QMutex, QMutexLocker, QObject, QThread, Signal, Slot
 
 from freesdn_agent.core.config import Config, get_config
 from freesdn_agent.scanners.base import BaseScanner, ScanProgress, ScanResult
+from freesdn_agent.services.found_hosts import FoundHosts
 from freesdn_agent.utils.netiface import interface_networks
+from freesdn_agent.utils.targets import ScanPlan
 
 logger = logging.getLogger(__name__)
 
@@ -58,8 +60,8 @@ class ScanWorker(QObject):
         self.config = config
         self._is_cancelled = False
         self._mutex = QMutex()
-        self._results: list[ScanResult] = []
-        self._seen_macs: set = set()
+        self._scanner: BaseScanner | None = None  # The one running now
+        self._found = FoundHosts()
 
     @property
     def is_cancelled(self) -> bool:
@@ -71,6 +73,8 @@ class ScanWorker(QObject):
         """Cancel the running scan."""
         with QMutexLocker(self._mutex):
             self._is_cancelled = True
+            if self._scanner is not None:
+                self._scanner.cancel()
             logger.info("Scan cancellation requested")
 
     @Slot()
@@ -87,6 +91,10 @@ class ScanWorker(QObject):
                 self.finished.emit([])
                 return
 
+            plan = ScanPlan(self.job.targets, self.job.interfaces, interface_networks)
+            for problem in plan.problems:
+                self.error.emit(problem)
+
             for scanner in scanners:
                 if self.is_cancelled:
                     logger.info("Scan cancelled")
@@ -101,50 +109,39 @@ class ScanWorker(QObject):
                     scanner.concurrency = self.config.scan.concurrency
 
                     # Run scan for each interface
-                    for interface in self.job.interfaces:
+                    self._scanner = scanner
+                    for interface, hosts in plan.for_scanner(scanner):
                         if self.is_cancelled:
                             break
 
-                        logger.info(f"Running {scanner_name} on {interface}")
-
-                        # Get targets (use job targets or default to interface subnet)
-                        targets = self.job.targets or interface_networks(interface)
-                        if not targets:
-                            logger.warning(
-                                f"Skipping {scanner_name} on {interface!r}: no targets "
-                                "given and no network could be derived from it"
-                            )
-                            continue
-                        logger.info(f"Scan targets: {targets}")
+                        logger.info(f"Running {scanner_name} on {interface} ({len(hosts)} hosts)")
 
                         # Execute scan with progress callback
                         for result in scanner.scan(
-                            targets=targets,
+                            targets=hosts,
                             interface=interface,
                             progress_callback=self._on_progress,
                         ):
                             if self.is_cancelled:
                                 break
 
-                            # Deduplicate by MAC address
-                            if result.mac_address and result.mac_address in self._seen_macs:
-                                continue
+                            if plan.leaves_out(result.ip_address):
+                                continue  # A multicast scanner hears everybody
 
-                            if result.mac_address:
-                                self._seen_macs.add(result.mac_address)
-
-                            self._results.append(result)
-                            self.device_found.emit(result)
+                            if self._found.add(result):
+                                self.device_found.emit(result)
 
                 except Exception as e:
                     logger.error(f"Scanner {scanner_name} failed: {e}")
                     self.error.emit(f"{scanner_name}: {str(e)}")
 
                 finally:
+                    self._scanner = None
                     self.scanner_finished.emit(scanner_name)
 
-            logger.info(f"Scan completed: {len(self._results)} devices found")
-            self.finished.emit(self._results)
+            results = self._found.all()
+            logger.info(f"Scan completed: {len(results)} devices found")
+            self.finished.emit(results)
 
         except Exception as e:
             logger.exception(f"Scan failed: {e}")

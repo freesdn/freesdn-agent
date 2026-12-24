@@ -128,20 +128,40 @@ chown -R freesdn-agent:freesdn-agent /opt/freesdn-agent /var/log/freesdn-agent 2
 # legacy file capability on upgrade; direct raw-socket CLI use still needs root.
 setcap -r /opt/freesdn-agent/bin/freesdn-agent 2>/dev/null || true
 
+# An update the agent staged itself but never started is over: this package brought another
+# binary. Its marker would count that binary's first start as the update's, and a second
+# start within a minute would put the old version back.
+rm -f /opt/freesdn-agent/bin/.freesdn-rollback /opt/freesdn-agent/bin/freesdn-agent.bak
+
 systemctl daemon-reload
+
+# An upgrade: dpkg names the version it replaces. The service keeps the state it had, and
+# one that was running gets the new binary now.
+if [ "$1" = "configure" ] && [ -n "$2" ]; then
+    CONFIG="/opt/freesdn-agent/config/FreeSDN Agent/config.json"
+    # Packages up to 1.0.4 stopped and disabled the service when they were replaced, which
+    # has just happened. A registered agent is started again: it would stay offline.
+    if dpkg --compare-versions "$2" le 1.0.4 \
+        && grep -q '"agent_id": *"[^"]' "$CONFIG" 2>/dev/null; then
+        systemctl enable freesdn-agent || true
+        systemctl restart freesdn-agent || true
+    else
+        systemctl try-restart freesdn-agent || true
+    fi
+    echo "FreeSDN Agent upgraded from $2."
+    exit 0
+fi
+
 echo ""
 echo "FreeSDN Agent installed."
 echo ""
 echo "Next steps:"
-echo "  0. Provision an unlocked Secret Service and D-Bus session for freesdn-agent."
-echo "     Set its DBUS_SESSION_BUS_ADDRESS in the service override and registration"
-echo "     environment. See DEPLOYMENT.md; the package does not create a keyring."
 echo "  1. Register:  sudo -u freesdn-agent env XDG_CONFIG_HOME=/opt/freesdn-agent/config \\"
-echo "                  DBUS_SESSION_BUS_ADDRESS=<your-service-user-bus-address> \\"
 echo "                  /opt/freesdn-agent/bin/freesdn-agent register \\"
 echo "                    --server https://your-freesdn.com --site-id <SITE-UUID>"
 echo "                (--site-id is required; the backend rejects a registration without it)"
 echo "                (registering as root writes to /root/.config, which the daemon cannot read)"
+echo "                (the agent key goes to /opt/freesdn-agent/config/FreeSDN Agent/agent.key, mode 600)"
 echo "  2. Approve the agent in FreeSDN UI → Agents"
 echo "  3. Start:     sudo systemctl enable --now freesdn-agent"
 echo ""
@@ -152,6 +172,11 @@ chmod 755 "${BUILD_DIR}/DEBIAN/postinst"
 cat > "${BUILD_DIR}/DEBIAN/prerm" << 'EOF'
 #!/bin/sh
 set -e
+# Only when the package goes. On an upgrade the service stays as it is and the new
+# package's postinst restarts it; this used to leave every upgraded agent off for good.
+case "$1" in
+    upgrade|failed-upgrade) exit 0 ;;
+esac
 if systemctl is-active --quiet freesdn-agent 2>/dev/null; then
     systemctl stop freesdn-agent || true
 fi

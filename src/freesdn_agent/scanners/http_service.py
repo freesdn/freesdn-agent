@@ -9,7 +9,7 @@ import re
 import socket
 import ssl
 from collections.abc import Callable, Generator
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -19,7 +19,13 @@ try:
 except ImportError:
     HTTPX_AVAILABLE = False
 
-from freesdn_agent.scanners.base import BaseScanner, DeviceType, ScanProgress, ScanResult
+from freesdn_agent.scanners.base import (
+    BaseScanner,
+    DeviceType,
+    ScanProgress,
+    ScanResult,
+    probe_each,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -178,15 +184,11 @@ class HTTPServiceScanner(BaseScanner):
         """
         self.reset()
 
-        # Build list of all endpoint combinations
-        endpoints = []
-        for ip in targets:
-            for port in self.http_ports:
-                endpoints.append((ip, port, False))
-            for port in self.https_ports:
-                endpoints.append((ip, port, True))
+        # Every host with every port, one at a time: a /16 is close to half a million.
+        services = [(p, False) for p in self.http_ports] + [(p, True) for p in self.https_ports]
+        endpoints = ((ip, port, is_https) for ip in targets for port, is_https in services)
 
-        total_endpoints = len(endpoints)
+        total_endpoints = len(targets) * len(services)
         completed = 0
         devices_found = 0
 
@@ -206,17 +208,13 @@ class HTTPServiceScanner(BaseScanner):
 
         # Use thread pool for concurrent scanning
         with ThreadPoolExecutor(max_workers=self.concurrency) as executor:
-            futures = {
-                executor.submit(self._probe_endpoint, ip, port, is_https): (ip, port, is_https)
-                for ip, port, is_https in endpoints
-            }
-
-            for future in as_completed(futures):
+            for (ip, port, _is_https), future in probe_each(
+                executor, self._probe_endpoint, endpoints, self.concurrency * 2
+            ):
                 if self._cancelled:
                     break
 
                 completed += 1
-                ip, port, is_https = futures[future]
 
                 try:
                     result = future.result()
@@ -238,11 +236,8 @@ class HTTPServiceScanner(BaseScanner):
                         elapsed_seconds=elapsed,
                     ))
 
-        # Convert results to ScanResults
+        # Convert results to ScanResults, also when stopped: these were found (E355)
         for ip, http_results in results_by_ip.items():
-            if self._cancelled:
-                break
-
             device_info = self._analyze_http_results(http_results)
             devices_found += 1
 
@@ -256,6 +251,9 @@ class HTTPServiceScanner(BaseScanner):
                 discovered_at=datetime.utcnow(),
                 http_port=device_info.get("http_port"),
                 https_port=device_info.get("https_port"),
+                open_ports=sorted({r.port for r in http_results}),
+                http_title=device_info.get("title"),
+                http_server=device_info.get("server_header"),
                 extra={
                     "http_services": [
                         {
@@ -307,6 +305,26 @@ class HTTPServiceScanner(BaseScanner):
         else:
             return self._probe_with_socket(ip, port, is_https, url, start_time)
 
+    #: Redirects followed on the device's own address, at most.
+    MAX_REDIRECTS = 5
+
+    @staticmethod
+    def _next_hop_on_the_device(response: "httpx.Response") -> "httpx.URL | None":
+        """The URL a redirect points to, when it stays on the scanned device's own
+        address (HTTP or HTTPS, any port); None for one that leaves it. A device could
+        point the agent at any address it reaches (a cloud metadata service, another
+        host's admin page), and the page it read would be sent to the server."""
+        here = response.request.url
+        try:
+            there = here.join(response.headers["location"])
+        except (KeyError, httpx.InvalidURL):
+            return None
+        if there.scheme not in ("http", "https"):
+            return None
+        if (there.host or "").lower() != (here.host or "").lower():
+            return None
+        return there
+
     def _probe_with_httpx(
         self, ip: str, port: int, is_https: bool, url: str, start_time: datetime
     ) -> HTTPScanResult | None:
@@ -314,12 +332,20 @@ class HTTPServiceScanner(BaseScanner):
         try:
             with httpx.Client(
                 timeout=self.timeout,
-                follow_redirects=self.follow_redirects,
+                follow_redirects=False,
                 verify=self.verify_ssl,
             ) as client:
-                response = client.get(url, headers={
-                    "User-Agent": "FreeSDN-Agent/1.0 (Network Discovery)",
-                })
+                headers = {"User-Agent": "FreeSDN-Agent/1.0 (Network Discovery)"}
+                response = client.get(url, headers=headers)
+                # Redirects are followed here, one hop at a time, only on the device's
+                # own address; one that leaves it is the answer (S13-2).
+                hops = 0
+                while self.follow_redirects and response.is_redirect:
+                    there = self._next_hop_on_the_device(response)
+                    if there is None or hops >= self.MAX_REDIRECTS:
+                        break
+                    hops += 1
+                    response = client.get(there, headers=headers)
 
                 response_time = (datetime.now() - start_time).total_seconds() * 1000
 

@@ -292,7 +292,7 @@ class SettingsDialog(QDialog):
         self.config.freesdn.url = self.server_url.text().strip()
 
         # Save to disk
-        self.config.save()
+        self.config.save_from_window()
         logger.info("Settings saved")
 
     def _save_and_accept(self) -> None:

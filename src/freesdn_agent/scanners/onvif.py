@@ -11,6 +11,7 @@ import socket
 import uuid
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from freesdn_agent.scanners.base import BaseScanner, DeviceType, ScanProgress, ScanResult
 
@@ -67,6 +68,7 @@ class ONVIFScanner(BaseScanner):
     SCANNER_NAME = "onvif"
     DISPLAY_NAME = "ONVIF WS-Discovery"
     REQUIRES_ROOT = False  # WS-Discovery works without privileges
+    USES_INTERFACE = True
 
     def __init__(self):
         super().__init__()
@@ -275,19 +277,35 @@ class ONVIFScanner(BaseScanner):
             extra["hardware_id"] = device.hardware_id
         if device.types:
             extra["types"] = device.types
+        extra["protocols"] = ["ONVIF"]
 
         return ScanResult(
             ip_address=device.ip_address,
             mac_address=None,  # WS-Discovery doesn't provide MAC
             hostname=hostname,
             device_type=DeviceType.CAMERA,
+            discovered_by=self.SCANNER_NAME,
             vendor=device.manufacturer,
             model=device.model,
-            firmware=None,
-            open_ports=[80, 554, 8080],  # Common ONVIF ports
-            protocols=["ONVIF", "RTSP"],
+            serial_number=device.serial,
+            onvif_url=device.xaddrs[0] if device.xaddrs else None,
+            open_ports=self._service_ports(device.xaddrs),
             extra=extra,
         )
+
+    @staticmethod
+    def _service_ports(xaddrs: list[str]) -> list[int]:
+        """The ports of the service addresses the camera itself named."""
+        ports: list[int] = []
+        for xaddr in xaddrs:
+            try:
+                url = urlsplit(xaddr)
+                port = url.port or {"http": 80, "https": 443}.get(url.scheme)
+            except ValueError:
+                continue
+            if port and port not in ports:
+                ports.append(port)
+        return ports
 
     def _get_interface_ip(self, interface: str) -> str:
         """Get IP address for network interface."""

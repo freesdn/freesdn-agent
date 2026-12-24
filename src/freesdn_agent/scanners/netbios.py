@@ -8,11 +8,17 @@ import logging
 import socket
 import struct
 from collections.abc import Callable, Generator
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from freesdn_agent.scanners.base import BaseScanner, DeviceType, ScanProgress, ScanResult
+from freesdn_agent.scanners.base import (
+    BaseScanner,
+    DeviceType,
+    ScanProgress,
+    ScanResult,
+    probe_each,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -133,17 +139,13 @@ class NetBIOSScanner(BaseScanner):
             ))
 
         with ThreadPoolExecutor(max_workers=self.concurrency) as executor:
-            futures = {
-                executor.submit(self._scan_host, ip): ip
-                for ip in targets
-            }
-
-            for future in as_completed(futures):
+            for (ip,), future in probe_each(
+                executor, self._scan_host, ((ip,) for ip in targets), self.concurrency * 2
+            ):
                 if self._cancelled:
                     break
 
                 completed += 1
-                ip = futures[future]
 
                 try:
                     netbios_result, smb_result = future.result()
@@ -283,29 +285,14 @@ class NetBIOSScanner(BaseScanner):
             if len(data) < 12:
                 return None
 
-            # Skip header (12 bytes) and query section
-            # Find the answer section
+            # Skip the header (12 bytes) and the questions, of which a reply has none:
+            # reading one that is not there put every field behind it 5 bytes off (E354).
             offset = 12
+            for _ in range(struct.unpack(">H", data[4:6])[0]):
+                offset = self._skip_name(data, offset) + 4  # Type and class
 
-            # Skip query name
-            while offset < len(data) and data[offset] != 0:
-                offset += 1
-            offset += 5  # Skip null terminator and query type/class
-
-            # Skip answer name
-            while offset < len(data) and data[offset] != 0:
-                if data[offset] & 0xC0 == 0xC0:  # Pointer
-                    offset += 2
-                    break
-                offset += 1
-            else:
-                offset += 1
-
-            if offset >= len(data) - 4:
-                return None
-
-            # Skip type, class, ttl
-            offset += 10
+            # Skip the answer's name, then its type, class, ttl and data length
+            offset = self._skip_name(data, offset) + 10
 
             if offset >= len(data) - 2:
                 return None
@@ -324,7 +311,7 @@ class NetBIOSScanner(BaseScanner):
                 # Name is 15 bytes + 1 byte type
                 name_bytes = data[offset:offset + 15]
                 name_type = data[offset + 15]
-                _flags = struct.unpack(">H", data[offset + 16:offset + 18])[0]  # noqa: F841  (wire field, kept for layout clarity)
+                is_group = bool(struct.unpack(">H", data[offset + 16:offset + 18])[0] & 0x8000)
 
                 name = name_bytes.decode('ascii', errors='ignore').strip()
                 type_name = NETBIOS_TYPES.get(name_type, f"0x{name_type:02x}")
@@ -332,7 +319,9 @@ class NetBIOSScanner(BaseScanner):
                 result.names.append((name, type_name))
 
                 # Extract primary info
-                if name_type == 0x00 and not result.netbios_name:
+                if name_type == 0x00 and is_group:  # The workgroup, not the computer
+                    result.domain = result.domain or name
+                elif name_type == 0x00 and not result.netbios_name:
                     result.netbios_name = name
                     result.is_workstation = True
                 elif name_type == 0x20:
@@ -356,6 +345,15 @@ class NetBIOSScanner(BaseScanner):
         except Exception as e:
             logger.debug(f"NBNS parse error: {e}")
             return None
+
+    @staticmethod
+    def _skip_name(data: bytes, offset: int) -> int:
+        """The offset behind the name at ``offset``: labels, or a pointer to them."""
+        while offset < len(data) and data[offset] != 0:
+            if data[offset] & 0xC0 == 0xC0:
+                return offset + 2
+            offset += data[offset] + 1
+        return offset + 1
 
     def _query_smb(self, ip: str) -> SMBResult | None:
         """

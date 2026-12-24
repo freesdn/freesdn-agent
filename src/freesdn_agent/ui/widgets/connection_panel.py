@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -25,10 +26,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from freesdn_agent.api.client import SyncFreeSDNClient
-from freesdn_agent.core.config import get_config
+from freesdn_agent.api.client import SecondFactorNeeded, SyncFreeSDNClient
+from freesdn_agent.core.config import get_config, has_credentials
 from freesdn_agent.core.credentials import delete_credentials, load_credentials, save_credentials
-from freesdn_agent.core.exceptions import AuthenticationError
+from freesdn_agent.core.exceptions import AuthenticationError, ConnectionError
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,7 @@ class ConnectionPanel(QFrame):
         self._site_id = None
         self._sites = []  # List of available sites
         self._client = None
+        self._trouble = ""  # Why the server does not answer now
 
         self._setup_ui()
         self._update_display()
@@ -105,11 +107,14 @@ class ConnectionPanel(QFrame):
     def _update_display(self) -> None:
         """Update the display based on connection state."""
         if self._connected:
+            color = "#ef4444" if self._trouble else "#22c55e"
             self.status_indicator.setStyleSheet(
-                "background-color: #22c55e; border-radius: 6px;"
+                f"background-color: {color}; border-radius: 6px;"
             )
             self.server_label.setText(self.config.freesdn.url)
-            self.details_label.setText("Connected")
+            self.details_label.setText(
+                f"No connection: {self._trouble}" if self._trouble else "Connected"
+            )
             self.connect_button.setText("Disconnect")
 
             # Show site selector when connected
@@ -124,6 +129,12 @@ class ConnectionPanel(QFrame):
 
             # Hide site selector when disconnected
             self.site_combo.setVisible(False)
+
+    def set_trouble(self, trouble: str) -> None:
+        """Say why the server does not answer now, or with "" that it does. The login
+        stays: the window asks again every minute."""
+        self._trouble = trouble
+        self._update_display()
 
     def _on_site_changed(self, index: int) -> None:
         """Handle site selection change."""
@@ -165,6 +176,17 @@ class ConnectionPanel(QFrame):
     def _connect(self, url: str, username: str, password: str,
                  save_creds: bool = True, silent: bool = False) -> None:
         """Attempt to connect to FreeSDN."""
+        if has_credentials(url):
+            # Kept out of the logs and the config file; httpx would send it as Basic
+            # auth in place of the agent's sign-in (security review 2026-12-12).
+            if not silent:
+                QMessageBox.critical(
+                    self,
+                    "Connection Failed",
+                    "Leave the user name and password out of the server address; "
+                    "enter them in the login fields.",
+                )
+            return
         logger.info(f"Connecting to {url}...")
 
         # Set busy cursor
@@ -190,6 +212,18 @@ class ConnectionPanel(QFrame):
             # Attempt authentication
             try:
                 client.login(username, password)
+            except SecondFactorNeeded as needed:
+                QApplication.restoreOverrideCursor()
+                if silent:
+                    # Nobody may be there when the window opens with the desktop.
+                    logger.warning("Auto-connect stopped: the account has a second factor")
+                    self.details_label.setText(
+                        "Click 'Connect' and enter the code of your second factor"
+                    )
+                    return
+                if not self._ask_for_code(client, needed.challenge):
+                    return
+                QApplication.setOverrideCursor(QCursor(Qt.WaitCursor))
             except AuthenticationError as e:
                 QApplication.restoreOverrideCursor()
                 if not silent:
@@ -206,7 +240,7 @@ class ConnectionPanel(QFrame):
 
             # Save URL to config
             self.config.freesdn.url = url
-            self.config.save()
+            self.config.save_from_window()
 
             # Save credentials if requested
             if save_creds:
@@ -275,6 +309,23 @@ class ConnectionPanel(QFrame):
                 )
         finally:
             QApplication.restoreOverrideCursor()
+
+    def _ask_for_code(self, client: SyncFreeSDNClient, challenge: str) -> bool:
+        """Complete a login with the code of the second factor; False when cancelled."""
+        said = ""
+        while True:
+            code, given = QInputDialog.getText(
+                self,
+                "Second Factor",
+                f"{said}Code from your authenticator app, or a recovery code:",
+            )
+            if not given:
+                return False
+            try:
+                client.confirm_second_factor(challenge, code)
+                return True
+            except (AuthenticationError, ConnectionError) as e:
+                said = f"{e}\n\n"
 
     def _disconnect(self) -> None:
         """Disconnect from FreeSDN."""
@@ -458,6 +509,13 @@ class ConnectDialog(QDialog):
             self.test_status.setStyleSheet("color: #ef4444; font-size: 12px; padding: 4px 0;")
             return
 
+        if has_credentials(url):
+            # Connect refuses such an address; the test reported success for it (12-17
+            # evening logic review).
+            self.test_status.setText("Leave the user name and password out of the address")
+            self.test_status.setStyleSheet("color: #ef4444; font-size: 12px; padding: 4px 0;")
+            return
+
         # Show testing status
         self.test_status.setText("Testing connection...")
         self.test_status.setStyleSheet("color: #f59e0b; font-size: 12px; padding: 4px 0;")
@@ -483,6 +541,16 @@ class ConnectDialog(QDialog):
         """Validate inputs and accept dialog."""
         if not self.url_input.text().strip():
             QMessageBox.warning(self, "Validation Error", "Server URL is required.")
+            self.url_input.setFocus()
+            return
+
+        if has_credentials(self.url_input.text().strip()):
+            QMessageBox.warning(
+                self,
+                "Validation Error",
+                "Leave the user name and password out of the server address; enter them "
+                "in the login fields.",
+            )
             self.url_input.setFocus()
             return
 

@@ -268,7 +268,7 @@ def test_naming_an_interface_scans_its_subnet(monkeypatch):
         monkeypatch, scanner, interfaces=["eth0"], networks=["192.168.10.0/24"]
     )
 
-    assert calls == [["192.168.10.0/24"]]
+    assert calls == [[f"192.168.10.{i}" for i in range(1, 255)]]
 
 
 def test_the_interface_name_is_never_handed_to_a_scanner(monkeypatch):
@@ -312,7 +312,7 @@ def test_explicit_targets_still_win(monkeypatch):
         networks=["192.168.10.0/24"],
     )
 
-    assert calls == [["10.0.0.0/24"]]
+    assert calls == [[f"10.0.0.{i}" for i in range(1, 255)]]
 
 
 def _widget_source(filename: str) -> str:
@@ -367,7 +367,7 @@ def test_there_is_exactly_one_windows_name_resolver():
     definers = [
         p.relative_to(root).as_posix()
         for p in root.rglob("*.py")
-        if "CurrentControlSet" in p.read_text(encoding="utf-8", errors="ignore")
+        if "4D36E972" in p.read_text(encoding="utf-8", errors="ignore")  # The adapters' key
     ]
 
     assert definers == ["utils/netiface.py"], f"the registry lookup is duplicated: {definers}"

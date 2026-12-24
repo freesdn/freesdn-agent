@@ -21,10 +21,12 @@ logger = logging.getLogger(__name__)
 class RateLimiter:
     """Token-bucket rate limiter for controlling report volume."""
 
-    def __init__(self, max_per_second: float = 10.0):
+    def __init__(self, max_per_second: float = 10.0, burst: float | None = None):
+        """``burst``: how many may come at once after a quiet time (a second's worth
+        without it)."""
         self._rate = max_per_second
-        self._tokens = max_per_second
-        self._max_tokens = max_per_second
+        self._max_tokens = max_per_second if burst is None else burst
+        self._tokens = self._max_tokens
         self._last_refill = time.monotonic()
 
     def allow(self) -> bool:
@@ -57,6 +59,8 @@ class BaseListener(ABC):
         self._running = False
         self._rate_limiter = RateLimiter(max_per_second=10.0)
         self._stats = {"received": 0, "reported": 0, "dropped": 0, "errors": 0}
+        #: Why it does not run, for the agent's status; None while it works.
+        self.trouble: str | None = None
 
     @abstractmethod
     async def run(self) -> None:
@@ -71,6 +75,11 @@ class BaseListener(ABC):
     def stats(self) -> dict[str, int]:
         return dict(self._stats)
 
+    def drop(self) -> None:
+        """One message was not passed on: counted, and said by the agent's status."""
+        self._stats["dropped"] += 1
+        self._ws.drops.count(f"{self.LISTENER_NAME} message(s)")
+
     async def _report(self, report_type: str, payload: dict[str, Any]) -> None:
         """Send a rate-limited report to the control plane."""
         self._stats["received"] += 1
@@ -82,7 +91,7 @@ class BaseListener(ABC):
                 self._stats["errors"] += 1
                 logger.debug("Failed to send %s report", report_type, exc_info=True)
         else:
-            self._stats["dropped"] += 1
+            self.drop()
 
     def _check_privileges(self) -> bool:
         """Check if we have the required privileges to run."""
@@ -97,45 +106,43 @@ class BaseListener(ABC):
 
         return has_raw_socket_capability()
 
-    async def safe_run(self) -> None:
+    def _failed(self, why: str, *, exc_info: bool = False) -> None:
+        """Say why it does not run: once, not again at every new try."""
+        level = logging.DEBUG if why == self.trouble else logging.WARNING
+        self.trouble = why
+        logger.log(level, "%s listener: %s", self.LISTENER_NAME, why, exc_info=exc_info)
+
+    async def safe_run(self) -> bool:
         """
         Wrapper around run() with privilege checks and error handling.
 
         If the listener can't start (no root, port in use), it logs
-        a warning and returns instead of crashing the daemon.
+        a warning and returns instead of crashing the daemon. True when
+        another try can help.
         """
         if self.REQUIRES_ROOT and not self._check_privileges():
-            logger.warning(
-                "%s listener requires root/admin — skipping",
-                self.LISTENER_NAME,
-            )
-            return
+            self._failed("needs root/admin or CAP_NET_RAW")
+            return False
 
         self._running = True
         try:
             logger.info("%s listener starting", self.LISTENER_NAME)
             await self.run()
+            if self._running:
+                self._failed("ended by itself (the log says why)")
+            return False
         except PermissionError:
-            logger.warning(
-                "%s listener: permission denied (need root/admin) — skipping",
-                self.LISTENER_NAME,
-            )
+            self._failed("permission denied (need root/admin)")
         except OSError as e:
             if e.errno in (98, 48, 10048):  # EADDRINUSE on Linux/macOS/Windows
-                logger.warning(
-                    "%s listener: port already in use — skipping",
-                    self.LISTENER_NAME,
-                )
+                self._failed("port already in use")
             else:
-                logger.warning(
-                    "%s listener failed: %s — skipping",
-                    self.LISTENER_NAME, e,
-                )
+                self._failed(f"failed: {e}")
         except asyncio.CancelledError:
             logger.info("%s listener cancelled", self.LISTENER_NAME)
             raise
-        except Exception:
-            logger.exception("%s listener crashed", self.LISTENER_NAME)
+        except Exception as e:
+            self._failed(f"crashed: {type(e).__name__}: {e}", exc_info=True)
         finally:
             self._running = False
             logger.info(
@@ -146,3 +153,4 @@ class BaseListener(ABC):
                 self._stats["dropped"],
                 self._stats["errors"],
             )
+        return True

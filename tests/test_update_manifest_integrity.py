@@ -154,9 +154,7 @@ def test_incomplete_manifest_is_refused() -> None:
 
 def test_unparseable_version_can_never_look_newer() -> None:
     svc = _svc(running="1.0.3")
-    ok, reason = svc._manifest_is_acceptable(
-        _manifest(version="latest"), GOOD_SHA, "latest"
-    )
+    ok, reason = svc._manifest_is_acceptable(_manifest(version="latest"), GOOD_SHA, "latest")
     assert ok is False
     assert reason == "unparseable_version"
 
@@ -184,3 +182,40 @@ def test_canonical_payload_matches_the_backend_serialisation() -> None:
     assert actual == expected
     assert b" " not in actual, "canonical form must carry no insignificant whitespace"
     assert actual.startswith(b'{"agent_type"'), "keys must be sorted"
+
+
+# ── the channel the signature binds ──────────────────────────────────────
+
+
+def _svc_on(channel: object) -> UpdaterService:
+    from types import SimpleNamespace
+
+    svc = _svc()
+    svc._config = SimpleNamespace(auto_update_channel=channel)
+    return svc
+
+
+@pytest.mark.parametrize("own", ["stable", "STABLE", "", None, "nightly"])
+def test_an_agent_off_the_beta_channel_refuses_a_signed_prerelease(own) -> None:
+    ok, reason = _svc_on(own)._manifest_is_acceptable(
+        _manifest(channel="prerelease"), GOOD_SHA, "1.0.4"
+    )
+    assert ok is False
+    assert reason == "channel_mismatch"
+
+
+@pytest.mark.parametrize("signed", ["stable", "prerelease"])
+def test_a_beta_agent_takes_stable_and_prerelease(signed: str) -> None:
+    ok, reason = _svc_on("beta")._manifest_is_acceptable(
+        _manifest(channel=signed), GOOD_SHA, "1.0.4"
+    )
+    assert (ok, reason) == (True, "")
+
+
+@pytest.mark.parametrize("signed", ["beta", "", "Stable"])
+def test_a_channel_no_feed_signs_is_refused(signed: str) -> None:
+    ok, reason = _svc_on("stable")._manifest_is_acceptable(
+        _manifest(channel=signed), GOOD_SHA, "1.0.4"
+    )
+    assert ok is False
+    assert reason == "channel_mismatch"

@@ -8,11 +8,18 @@ import logging
 import re
 import socket
 from collections.abc import Callable, Generator
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 
-from freesdn_agent.scanners.base import BaseScanner, DeviceType, ScanProgress, ScanResult
+from freesdn_agent.scanners.base import (
+    BaseScanner,
+    DeviceType,
+    ScanProgress,
+    ScanResult,
+    plain_text,
+    probe_each,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -143,15 +150,15 @@ class BannerScanner(BaseScanner):
         """
         self.reset()
 
-        # Build endpoint list
-        endpoints = []
-        for ip in targets:
-            if self.scan_ssh:
-                endpoints.append((ip, self.ssh_port, "ssh"))
-            if self.scan_telnet:
-                endpoints.append((ip, self.telnet_port, "telnet"))
+        # Every host with every service
+        services = []
+        if self.scan_ssh:
+            services.append((self.ssh_port, "ssh"))
+        if self.scan_telnet:
+            services.append((self.telnet_port, "telnet"))
+        endpoints = ((ip, port, service) for ip in targets for port, service in services)
 
-        total = len(endpoints)
+        total = len(targets) * len(services)
         completed = 0
         devices_found = 0
 
@@ -170,17 +177,13 @@ class BannerScanner(BaseScanner):
             ))
 
         with ThreadPoolExecutor(max_workers=self.concurrency) as executor:
-            futures = {
-                executor.submit(self._grab_banner, ip, port, service): (ip, port, service)
-                for ip, port, service in endpoints
-            }
-
-            for future in as_completed(futures):
+            for (ip, port, _service), future in probe_each(
+                executor, self._grab_banner, endpoints, self.concurrency * 2
+            ):
                 if self._cancelled:
                     break
 
                 completed += 1
-                ip, port, service = futures[future]
 
                 try:
                     result = future.result()
@@ -202,11 +205,8 @@ class BannerScanner(BaseScanner):
                         elapsed_seconds=elapsed,
                     ))
 
-        # Convert to ScanResults
+        # Convert to ScanResults, also when stopped: these were found (E355)
         for ip, banner_results in results_by_ip.items():
-            if self._cancelled:
-                break
-
             device_info = self._analyze_banners(banner_results)
             devices_found += 1
 
@@ -216,6 +216,8 @@ class BannerScanner(BaseScanner):
                 vendor=device_info.get("vendor"),
                 discovered_by=self.SCANNER_NAME,
                 discovered_at=datetime.utcnow(),
+                open_ports=sorted({r.port for r in banner_results}),
+                services={r.service: r.banner for r in banner_results},
                 extra={
                     "banners": [
                         {
@@ -301,11 +303,11 @@ class BannerScanner(BaseScanner):
         try:
             # SSH sends banner immediately on connect
             banner = sock.recv(256)
-            if banner:
-                banner_str = banner.decode('utf-8', errors='ignore').strip()
-                # SSH banners start with "SSH-"
-                if banner_str.startswith('SSH-'):
-                    return banner_str
+            # SSH banners start with "SSH-". The first line is the banner; the key exchange
+            # may follow it in the same packet.
+            if banner.startswith(b'SSH-'):
+                line = banner.splitlines()[0].decode('utf-8', errors='ignore')
+                return plain_text(line).strip()
             return None
         except Exception as e:
             logger.debug(f"SSH banner error: {e}")
@@ -339,7 +341,7 @@ class BannerScanner(BaseScanner):
                         text += bytes([all_data[i]])
                         i += 1
 
-                banner_str = text.decode('utf-8', errors='ignore').strip()
+                banner_str = plain_text(text.decode('utf-8', errors='ignore')).strip()
 
                 # Clean up and limit length
                 banner_str = re.sub(r'\s+', ' ', banner_str)[:500]

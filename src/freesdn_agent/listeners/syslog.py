@@ -19,6 +19,12 @@ from freesdn_agent.listeners.base import BaseListener, RateLimiter
 logger = logging.getLogger(__name__)
 
 MAX_BACKLOG = 2000
+#: Lines passed on in a second, and at once after a quiet time. The server takes 10
+#: messages a second from one agent, all kinds together (E1130): the rest is for
+#: scans, traps and the agent's sign of life. It takes one line in a message, so
+#: several cannot share one.
+LINES_PER_SECOND = 6.0
+LINES_AT_ONCE = 100.0
 MAX_MESSAGE_LENGTH = 8192  # RFC 5424 recommendation
 
 # Control character stripping pattern (keep printable + whitespace)
@@ -131,13 +137,13 @@ class _SyslogProtocol(asyncio.DatagramProtocol):
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         # Drop oversized messages to prevent memory abuse
         if len(data) > MAX_MESSAGE_LENGTH:
-            self._listener._stats["dropped"] += 1
+            self._listener.drop()
             return
         try:
             message = data.decode("utf-8", errors="replace")
             self.queue.put_nowait((message, addr[0]))
         except asyncio.QueueFull:
-            self._listener._stats["dropped"] += 1
+            self._listener.drop()
 
     def error_received(self, exc: Exception) -> None:
         logger.debug("Syslog socket error: %s", exc)
@@ -150,13 +156,13 @@ class _SyslogProtocol(asyncio.DatagramProtocol):
 class SyslogListener(BaseListener):
     """Syslog receiver using asyncio DatagramProtocol."""
 
+    # Whether the port needs a privilege depends on its number and the system, so
+    # opening it decides: REQUIRES_ROOT kept port 5514 closed as well.
     LISTENER_NAME = "Syslog"
-    REQUIRES_ROOT = True  # Port 514
 
     def __init__(self, ws_client, config):
         super().__init__(ws_client, config)
-        # Higher rate limit for syslog — can be very chatty
-        self._rate_limiter = RateLimiter(max_per_second=100.0)
+        self._rate_limiter = RateLimiter(LINES_PER_SECOND, burst=LINES_AT_ONCE)
 
     async def run(self) -> None:
         port = self._config.syslog_port

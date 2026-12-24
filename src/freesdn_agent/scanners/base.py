@@ -4,12 +4,16 @@ Base Scanner Interface.
 Defines the common interface for all network scanners.
 """
 
+import itertools
 import logging
+import re
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable, Iterator
+from concurrent.futures import FIRST_COMPLETED, Executor, Future, wait
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +33,26 @@ class DeviceType(str, Enum):
     WORKSTATION = "workstation"
     IOT_DEVICE = "iot_device"
     FIREWALL = "firewall"
+
+
+#: The widest text the server takes in each field. One device with a longer name would
+#: have the server refuse the whole list it is in.
+_TEXT_LIMITS = {"hostname": 255, "vendor": 128, "http_title": 255, "http_server": 255}
+
+#: Control characters but tabs and line breaks. A server up to 27.01.0-beta.2 cannot store
+#: a zero byte, and lost every host of the scan that had one in a banner.
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
+
+
+def plain_text(value: Any) -> Any:
+    """What a device answered without its control characters, in every text and key."""
+    if isinstance(value, str):
+        return _CONTROL.sub("", value)
+    if isinstance(value, dict):
+        return {plain_text(key): plain_text(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [plain_text(item) for item in value]
+    return value
 
 
 @dataclass
@@ -55,6 +79,15 @@ class ScanResult:
     model: str | None = None
     manufacturer: str | None = None
 
+    # What the server keeps of a host, in its own names (E345, E350)
+    discovered_via: list[str] = field(default_factory=list)  # Every scanner that saw it
+    open_ports: list[int] = field(default_factory=list)
+    services: dict[str, Any] = field(default_factory=dict)
+    mdns_services: list[str] = field(default_factory=list)
+    ssdp_info: dict[str, Any] | None = None
+    http_title: str | None = None
+    http_server: str | None = None
+
     # Extra data (protocol-specific)
     extra: dict = field(default_factory=dict)
 
@@ -62,9 +95,17 @@ class ScanResult:
     is_new: bool = True
     confidence: float = 0.0  # Classification confidence 0-1
 
+    def __post_init__(self) -> None:
+        if self.discovered_by and not self.discovered_via:
+            self.discovered_via = [self.discovered_by]
+        for name, limit in _TEXT_LIMITS.items():
+            text = getattr(self, name)
+            if text and len(text) > limit:
+                setattr(self, name, text[:limit])
+
     def to_dict(self) -> dict:
         """Convert to dictionary for JSON serialization."""
-        return {
+        return plain_text({
             "ip_address": self.ip_address,
             "mac_address": self.mac_address,
             "hostname": self.hostname,
@@ -80,10 +121,17 @@ class ScanResult:
             "firmware_version": self.firmware_version,
             "model": self.model,
             "manufacturer": self.manufacturer,
+            "discovered_via": self.discovered_via,
+            "open_ports": self.open_ports,
+            "services": self.services,
+            "mdns_services": self.mdns_services,
+            "ssdp_info": self.ssdp_info,
+            "http_title": self.http_title,
+            "http_server": self.http_server,
             "extra": self.extra,
             "is_new": self.is_new,
             "confidence": self.confidence,
-        }
+        })
 
 
 @dataclass
@@ -99,6 +147,31 @@ class ScanProgress:
     elapsed_seconds: float = 0.0
 
 
+def probe_each(
+    executor: Executor, probe: Callable[..., Any], items: Iterable[tuple], limit: int
+) -> Iterator[tuple[tuple, Future]]:
+    """Run ``probe(*item)`` for every item; each item with its finished future.
+
+    At most ``limit`` wait or run at a time. Handing the executor a whole network at once
+    kept one future per address and port in memory, and a scan that was stopped still
+    waited for every one of them.
+    """
+    left = iter(items)
+    waiting: dict[Future, tuple] = {}
+    try:
+        while True:
+            for item in itertools.islice(left, limit - len(waiting)):
+                waiting[executor.submit(probe, *item)] = item
+            if not waiting:
+                return
+            done, _ = wait(waiting, return_when=FIRST_COMPLETED)
+            for future in done:
+                yield waiting.pop(future), future
+    finally:
+        for future in waiting:  # Stopped: do not start the ones still in the queue
+            future.cancel()
+
+
 class BaseScanner(ABC):
     """
     Base class for all network scanners.
@@ -109,6 +182,9 @@ class BaseScanner(ABC):
     SCANNER_NAME: str = "base"
     DISPLAY_NAME: str = "Base Scanner"
     REQUIRES_ROOT: bool = False
+    #: Whether it sends from the interface it is given. One that lets the system route
+    #: scans a host once, however many interfaces the scan names.
+    USES_INTERFACE: bool = False
 
     def __init__(
         self,

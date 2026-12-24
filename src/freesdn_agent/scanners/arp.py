@@ -12,6 +12,7 @@ from datetime import datetime
 
 from freesdn_agent.scanners.base import BaseScanner, DeviceType, ScanProgress, ScanResult
 from freesdn_agent.services.oui_lookup import lookup_vendor
+from freesdn_agent.utils.targets import Targets
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,7 @@ class ARPScanner(BaseScanner):
     SCANNER_NAME = "arp"
     DISPLAY_NAME = "ARP Discovery"
     REQUIRES_ROOT = True
+    USES_INTERFACE = True
 
     def __init__(
         self,
@@ -165,40 +167,12 @@ class ARPScanner(BaseScanner):
         return results
 
     def _parse_target(self, target: str) -> list[str]:
-        """
-        Parse target string into list of IP addresses.
-
-        Supports:
-        - CIDR notation: 192.168.1.0/24
-        - Range notation: 192.168.1.1-192.168.1.254
-        - Single IP: 192.168.1.1
-        """
-        ip_list = []
-
+        """The addresses ``target`` names (see :mod:`freesdn_agent.utils.targets`)."""
         try:
-            if "/" in target:
-                # CIDR notation
-                network = ipaddress.ip_network(target, strict=False)
-                ip_list = [str(ip) for ip in network.hosts()]
-            elif "-" in target:
-                # Range notation
-                start_ip, end_ip = target.split("-")
-                start = ipaddress.ip_address(start_ip.strip())
-                end = ipaddress.ip_address(end_ip.strip())
-
-                current = start
-                while current <= end:
-                    ip_list.append(str(current))
-                    current = ipaddress.ip_address(int(current) + 1)
-            else:
-                # Single IP
-                ip = ipaddress.ip_address(target)
-                ip_list = [str(ip)]
-
-        except Exception as e:
+            return [str(ipaddress.ip_address(host)) for host in Targets([target]).hosts()]
+        except ValueError as e:
             logger.error(f"Failed to parse target '{target}': {e}")
-
-        return ip_list
+            return []
 
     def _classify_device(self, vendor: str | None, mac_address: str) -> DeviceType:
         """Classify device type based on vendor and MAC."""

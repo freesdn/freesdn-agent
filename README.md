@@ -45,17 +45,22 @@ There is no MSI and no `.pkg` installer yet.
 
 ```bash
 sudo dpkg -i freesdn-agent_*.deb
-# Provision the service account's Secret Service and register as described
-# in DEPLOYMENT.md, then approve the agent in the FreeSDN UI.
+# Register as the service's account, not as root:
+sudo -u freesdn-agent env XDG_CONFIG_HOME=/opt/freesdn-agent/config \
+  /opt/freesdn-agent/bin/freesdn-agent register \
+    --server https://freesdn.example.com --site-id <uuid>
+# Approve the agent in the FreeSDN UI, then:
 sudo systemctl enable --now freesdn-agent
 ```
 
 The package installs a systemd unit that runs as a dedicated `freesdn-agent`
-service user with `AmbientCapabilities=CAP_NET_RAW`, not as root.
-Registration must use that account, `/opt/freesdn-agent/config`, and the same
-unlocked Secret Service/D-Bus session as the service. The package does not
-provision a credential store. Follow the [Linux service runbook](DEPLOYMENT.md#linux-systemd)
-and verify `Stored in keyring` before enabling the daemon.
+service user with `AmbientCapabilities=CAP_NET_RAW`, not as root. Register as
+that user, with the command above: the service cannot read what root registered.
+A server needs no keyring. The agent keeps its key in
+`/opt/freesdn-agent/config/FreeSDN Agent/agent.key`, mode 600, which only that
+user can read. To check it, run `status` in the same way as `register`: it says
+`Stored in key file`. More in the
+[Linux service runbook](DEPLOYMENT.md#linux-systemd).
 
 **Windows (standalone binary)**
 
@@ -74,17 +79,26 @@ chmod +x macos-freesdn-agent
 ./macos-freesdn-agent daemon
 ```
 
-Run registration and the daemon as the same user with access to the same
-unlocked login keychain. A launchd service requires separate acceptance.
+Run both commands as the same user: the agent's key is in that user's login
+keychain, which has to be unlocked. There is no macOS service yet.
 
 macOS binaries are not notarised, so Gatekeeper will block the first run.
 Clear the quarantine attribute yourself if you accept that:
 `xattr -d com.apple.quarantine macos-freesdn-agent`.
 
 The `register` command prompts for your FreeSDN admin credentials, creates the
-agent row in the backend, and stores the API key in the OS keyring (Windows
-Credential Manager, macOS Keychain, Linux Secret Service). The key is never
-written to the config file on disk.
+agent in FreeSDN, and stores the agent's key where only the account that
+registered can read it:
+
+- **Windows:** in that account's Credential Manager. A Windows service has to run
+  under the same account.
+- **macOS:** in that user's login keychain.
+- **Linux:** in the file `agent.key` next to `config.json`, mode 600. The daemon
+  refuses to start if others can read the file. On a desktop with a keyring
+  (Secret Service) the key goes there instead. If that keyring is locked,
+  `register` reports an error and does not use the file.
+
+The key is not in `config.json`, and it is never printed.
 
 After registering, approve the agent in the web UI under Site - Agent tab.
 
@@ -92,18 +106,28 @@ After registering, approve the agent in the web UI under Site - Agent tab.
 
 Two different mechanisms protect two different paths. Do not confuse them.
 
-**Downloads from this Releases page are checksummed, not signed.** Every
-binary has a `.sha256` sidecar, and a combined `SHA256SUMS.txt` covers all of
-the release assets including the `.deb` and the SBOM. Verify with:
+**Downloads from this Releases page are checksummed, and from the release
+after v1.0.4 on, attested.** Every binary has a `.sha256` sidecar, and a
+combined `SHA256SUMS.txt` covers all of the release assets including the
+`.deb` and the SBOM. Verify with:
 
 ```bash
 sha256sum -c SHA256SUMS.txt
 ```
 
-There are no detached signatures, no cosign bundles and no PGP signatures on
-these artifacts. A checksum served from the same host as the file it describes
-proves the download was not corrupted; it does not prove the host was not
-compromised.
+A checksum served from the same host as the file it describes proves the
+download was not corrupted; it does not prove the host was not compromised.
+Each file of a release after v1.0.4 also has a GitHub build provenance
+attestation. It is signed through Sigstore with the release workflow's own
+identity, with no long-lived key, and shows that this repository's release
+workflow built the file, and from which commit. Check it with the GitHub CLI:
+
+```bash
+gh attestation verify linux-amd64-freesdn-agent --repo freesdn/freesdn-agent
+```
+
+There are still no detached publisher signatures, no cosign bundles and no
+PGP signatures on these artifacts, and the binaries are not code-signed.
 
 **The in-app auto-update feed is genuinely signed.** When your own FreeSDN
 instance serves a release to the agents it manages, it signs the binary with

@@ -17,6 +17,7 @@ import sys
 from datetime import UTC, datetime
 
 from freesdn_agent import __version__
+from freesdn_agent.core.agent_key import AgentKeyUnavailable
 from freesdn_agent.core.config import Config, get_config
 from freesdn_agent.core.exceptions import AgentRejected
 
@@ -30,6 +31,8 @@ class AgentDaemon:
         self.config = config or get_config()
         self._running = False
         self._started_at: datetime | None = None
+        # Not set while stop() is under way
+        self._stopped = asyncio.Event()
 
         # Components (lazily wired in start())
         self._ws_client = None
@@ -42,12 +45,13 @@ class AgentDaemon:
 
     async def start(self) -> None:
         """Start the daemon and all subsystems."""
-        from freesdn_agent.api.ws_client import AgentWSClient
-        from freesdn_agent.listeners import ListenerManager
+        from freesdn_agent.api.ws_client import AgentWSClient, outbox_store_path
+        from freesdn_agent.listeners import ListenerManager, down_path
         from freesdn_agent.services.async_scan_manager import AsyncScanManager
+        from freesdn_agent.services.drops import dropped_path
         from freesdn_agent.services.heartbeat import HeartbeatService
         from freesdn_agent.services.rollback import check_rollback_needed
-        from freesdn_agent.services.scheduler import SchedulerService
+        from freesdn_agent.services.scheduler import SchedulerService, schedules_path
         from freesdn_agent.services.task_executor import TaskExecutor
         from freesdn_agent.services.updater import UpdaterService
 
@@ -84,6 +88,11 @@ class AgentDaemon:
             # anything, so editing it to fix a connection problem -- the obvious
             # thing for an operator to try -- did nothing.
             websocket_url=daemon_cfg.websocket_url,
+            websocket_set_by_hand=daemon_cfg.websocket_set_by_hand,
+            # Kept reports waiting for the server outlive a stop of the agent (R14):
+            # written beside its key file, read back when it starts again.
+            outbox_store=outbox_store_path(Config.get_config_dir(), daemon_cfg.agent_id),
+            drops_file=dropped_path(Config.get_config_dir()),
         )
 
         self._heartbeat = HeartbeatService(
@@ -109,11 +118,13 @@ class AgentDaemon:
             ws_client=self._ws_client,
             scan_manager=self._scan_manager,
             schedules=self.config.schedules,
+            store=schedules_path(Config.get_config_dir(), daemon_cfg.agent_id),
         )
 
         self._listener_manager = ListenerManager(
             ws_client=self._ws_client,
             config=self.config.passive,
+            down_file=down_path(Config.get_config_dir()),
         )
 
         # Register incoming-message handler
@@ -130,7 +141,8 @@ class AgentDaemon:
         #
         # Nothing needs to replace it: ``check_rollback_needed`` clears the marker
         # itself on a later startup once ``first_boot_at`` is older than the
-        # window, which is the actual "this update is healthy" signal.
+        # window and the build has signed in, which is the actual "this update
+        # is healthy" signal.
 
         # Run all subsystems concurrently.
         #
@@ -168,6 +180,10 @@ class AgentDaemon:
                 ):
                     continue
                 break
+            if not self._running:
+                # stop() is under way, and its last reports need the connection, which is
+                # one of these tasks (E1261).
+                await self._stopped.wait()
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
@@ -205,7 +221,14 @@ class AgentDaemon:
             return
         self._running = False
         logger.info("Shutting down daemon …")
+        try:
+            await self._stop_all()
+        finally:
+            self._stopped.set()
+        logger.info("Daemon stopped")
 
+    async def _stop_all(self) -> None:
+        """Stop each part; the connection after the scans, whose results it sends."""
         if self._updater:
             self._updater.stop()
         if self._scheduler:
@@ -214,12 +237,14 @@ class AgentDaemon:
             self._listener_manager.stop()
         if self._heartbeat:
             self._heartbeat.stop()
-        if self._ws_client:
-            await self._ws_client.close()
-        if self._scan_manager:
-            self._scan_manager.shutdown()
-
-        logger.info("Daemon stopped")
+        try:
+            if self._scan_manager:
+                await self._scan_manager.finish()
+            if self._ws_client:
+                await self._ws_client.close()
+        finally:
+            if self._scan_manager:
+                self._scan_manager.shutdown()
 
     @property
     def uptime_seconds(self) -> float:
@@ -263,29 +288,53 @@ def run_daemon(config: Config | None = None) -> int:
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
+    from freesdn_agent.services.rollback import end_was_no_crash
+
+    stopping: list[asyncio.Task[None]] = []
+
+    def told_to_stop() -> None:
+        end_was_no_crash()
+        stopping.append(loop.create_task(daemon.stop()))
+
     # Graceful shutdown on SIGINT / SIGTERM
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(sig, lambda: loop.create_task(daemon.stop()))
+            loop.add_signal_handler(sig, told_to_stop)
         except NotImplementedError:
             # Windows doesn't support add_signal_handler
             pass
 
+    started = loop.create_task(daemon.start())
     try:
-        loop.run_until_complete(daemon.start())
+        loop.run_until_complete(started)
         return 0
     except KeyboardInterrupt:
+        end_was_no_crash()
         loop.run_until_complete(daemon.stop())
+        # start() waits for that, and then takes its own tasks down.
+        loop.run_until_complete(asyncio.wait({started}, timeout=5.0))
         return 0
     except AgentRejected as e:
         # Non-zero so `systemctl status` says failed and the journal carries a
         # reason. Retrying is pointless here -- an operator has to re-register
         # or fix site_id -- but sitting there looking healthy is worse.
+        end_was_no_crash(refused_by_server=True)
         logger.error(
             "Agent rejected by the control plane: %s. "
             "Re-run 'freesdn-agent register' or correct site_id in the config.",
             e,
         )
         return 1
+    except AgentKeyUnavailable as e:
+        # A key store that is not ready says nothing about the build, unless it stays so.
+        end_was_no_crash(without_key=True)
+        # A clean line in the journal instead of a PyInstaller traceback.
+        logger.error("%s", e)
+        return 1
     finally:
+        # start() is back as soon as the connection ends, in the middle of stop(). The rest
+        # of it, which keeps the reports and ends the running scan, went with the loop
+        # (E1135).
+        if stopping:
+            loop.run_until_complete(asyncio.gather(*stopping, return_exceptions=True))
         loop.close()
