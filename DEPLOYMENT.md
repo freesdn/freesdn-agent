@@ -145,7 +145,7 @@ will report "Agent not registered":
 ```bash
 sudo -u freesdn-agent env XDG_CONFIG_HOME=/opt/freesdn-agent/config \
   /opt/freesdn-agent/bin/freesdn-agent register \
-    --server https://your-freesdn.com --site-id <site-uuid>
+    --server https://freesdn.example.com --site-id <site-uuid>
 ```
 
 Run `status` with the same user and environment and require `Stored in key file`

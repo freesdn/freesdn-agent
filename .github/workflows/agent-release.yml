@@ -279,7 +279,9 @@ jobs:
           # the SBOM as a workflow artifact.
           upload-release-assets: false
           upload-artifact: true
-          artifact-name: "sbom-${{ steps.version.outputs.version }}"
+          # The file in the release has this name too: 1.0.6 published "sbom-1.0.6", and the
+          # release text names the .spdx.json.
+          artifact-name: "freesdn-agent-${{ steps.version.outputs.version }}.spdx.json"
 
   # ==========================================================================
   # Create GitHub Release
@@ -346,7 +348,7 @@ jobs:
                 *Windows*) prefix="win64" ;;
                 *macOS*)   prefix="macos" ;;
                 *deb*)     prefix="" ;;
-                sbom-*)    prefix="" ;;
+                *.spdx.json) prefix="" ;;
                 *)         prefix="" ;;
               esac
               if [ -n "$prefix" ]; then
@@ -394,13 +396,13 @@ jobs:
             sudo dpkg -i freesdn-agent_${{ steps.version.outputs.version }}_amd64.deb
             # Register as the service's account; its key is kept in agent.key, mode 600
             # (<SITE-UUID>: open the site in FreeSDN and take it from the address bar)
-            sudo -u freesdn-agent env XDG_CONFIG_HOME=/opt/freesdn-agent/config /opt/freesdn-agent/bin/freesdn-agent register --server https://your-freesdn.com --site-id <SITE-UUID> --name "DC Agent"
+            sudo -u freesdn-agent env XDG_CONFIG_HOME=/opt/freesdn-agent/config /opt/freesdn-agent/bin/freesdn-agent register --server https://freesdn.example.com --site-id <SITE-UUID> --name "DC Agent"
             # Approve the agent in the UI
             sudo systemctl enable --now freesdn-agent
 
             # Windows (run as Administrator)
             # (<SITE-UUID>: open the site in FreeSDN and take it from the address bar)
-            .\win64-freesdn-agent.exe register --server https://your-freesdn.com --site-id <SITE-UUID> --name "Office Agent"
+            .\win64-freesdn-agent.exe register --server https://freesdn.example.com --site-id <SITE-UUID> --name "Office Agent"
             # Approve the agent in the UI
             .\win64-freesdn-agent.exe daemon
             ```

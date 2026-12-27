@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -248,6 +250,30 @@ def test_an_error_that_is_not_about_permission_is_no_reason_to_go_on(
     assert [path.name for path in agent_file.parent.iterdir()] == [agent_file.name]
     assert agent_file.read_bytes() == OLD
     assert "Cannot allocate memory" in service._not_staged
+
+
+@pytest.mark.parametrize("booted", [False, True])
+def test_a_second_update_does_not_take_the_only_good_program(
+    agent_file: Path, monkeypatch: pytest.MonkeyPatch, booted: bool
+) -> None:
+    """E1285. The first build could not be taken back, or waits for the restart: the running
+    version has only its other name. Old: the next build's backup took that name, with the
+    program that never ran. One that did start is the running version, and is kept."""
+    backup = agent_file.with_suffix(agent_file.suffix + ".bak")
+    monkeypatch.setattr(rollback, "_binary_path", lambda: agent_file)
+    monkeypatch.setattr(up, "write_rollback_marker", rollback.write_rollback_marker)
+    monkeypatch.setattr(up, "_why_it_does_not_start", lambda *_args: "")
+    assert _stage(b"first") is True
+    assert (agent_file.read_bytes(), backup.read_bytes()) == (b"first", OLD)
+    if booted:
+        rollback._add_to_note(rollback._marker_path(), "first_boot_at")
+
+    assert _stage(b"second") is True
+
+    kept = b"first" if booted else OLD
+    assert (agent_file.read_bytes(), backup.read_bytes()) == (b"second", kept)
+    marker = json.loads(rollback._marker_path().read_text(encoding="utf-8"))
+    assert marker["previous_binary_hash"] == hashlib.sha256(kept).hexdigest()
 
 
 def test_the_running_version_comes_back_when_its_place_is_held_for_a_moment(

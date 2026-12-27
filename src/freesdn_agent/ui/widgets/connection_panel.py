@@ -30,6 +30,7 @@ from freesdn_agent.api.client import SecondFactorNeeded, SyncFreeSDNClient
 from freesdn_agent.core.config import get_config, has_credentials
 from freesdn_agent.core.credentials import delete_credentials, load_credentials, save_credentials
 from freesdn_agent.core.exceptions import AuthenticationError, ConnectionError
+from freesdn_agent.utils.address_check import in_the_clear
 
 logger = logging.getLogger(__name__)
 
@@ -187,6 +188,8 @@ class ConnectionPanel(QFrame):
                     "enter them in the login fields.",
                 )
             return
+        if in_the_clear(url) and not self._may_go_in_the_clear(url, silent):
+            return
         logger.info(f"Connecting to {url}...")
 
         # Set busy cursor
@@ -309,6 +312,31 @@ class ConnectionPanel(QFrame):
                 )
         finally:
             QApplication.restoreOverrideCursor()
+
+    def _may_go_in_the_clear(self, url: str, silent: bool) -> bool:
+        """Whether the password may go to an http:// address, asked once for each. The
+        command line refuses such an address unless it is told that it is wanted."""
+        if self.config.freesdn.in_the_clear_to == url:
+            return True
+        if silent:
+            logger.warning("Auto-connect stopped: the server address is not https://")
+            self.details_label.setText(
+                "Click 'Connect': the server address is not https://"
+            )
+            return False
+        answer = QMessageBox.warning(
+            self,
+            "Connection Not Encrypted",
+            "This address does not start with https://. Your password and everything the "
+            "agent finds can be read by others on the way to the server.\n\n"
+            "Connect anyway? Do that only on a network you trust.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return False
+        self.config.freesdn.in_the_clear_to = url
+        return True
 
     def _ask_for_code(self, client: SyncFreeSDNClient, challenge: str) -> bool:
         """Complete a login with the code of the second factor; False when cancelled."""

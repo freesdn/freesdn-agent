@@ -38,7 +38,7 @@ import time
 import pytest
 
 from freesdn_agent.api.ws_client import AgentWSClient
-from freesdn_agent.core.config import Config
+from freesdn_agent.core.config import Config, DaemonConfig
 from freesdn_agent.core.exceptions import AgentRejected
 from freesdn_agent.daemon import main as daemon_main
 from freesdn_agent.listeners import ListenerManager as ActualListenerManager
@@ -404,6 +404,30 @@ async def test_a_stored_address_of_this_machine_is_not_the_servers(
     assert await _dialled(monkeypatch, stored, server, ["worked", "worked"]) == [used, used]
 
 
+@pytest.mark.parametrize(
+    ("stored", "server", "used"),
+    [
+        ("ws://sdn.example.com/w/a", "https://sdn.example.com", "wss://sdn.example.com/w/a"),
+        # The same host: at the port the agent was registered at, which has TLS.
+        ("ws://sdn.example.com:8080/w/a", "https://sdn.example.com", "wss://sdn.example.com/w/a"),
+        ("ws://SDN.example.com/w?a", "https://sdn.example.com:81", "wss://sdn.example.com:81/w?a"),
+        ("WS://192.0.2.7:8080/ws/a", "HTTPS://sdn.example.com", "wss://192.0.2.7:8080/ws/a"),
+        # Its own machine: the key does not leave it.
+        ("ws://localhost/ws/a", "https://localhost", "ws://localhost/ws/a"),
+        ("ws://127.0.0.1:8000/ws/a", "https://[::1]", "ws://127.0.0.1:8000/ws/a"),
+        # Registered at http:// on purpose (--allow-http): the server may have no TLS at all.
+        ("ws://sdn.example.com/ws/a", "http://sdn.example.com", "ws://sdn.example.com/ws/a"),
+    ],
+)
+async def test_an_https_agent_connects_with_wss(monkeypatch, caplog, stored, server, used):
+    """E1284. Old: only registering made wss:// of the ws:// address of a server that does not
+    know of the TLS in front of it. An agent that registered with 1.0.4 has the ws:// one in
+    its config, and its key went there in clear at every connection."""
+    with caplog.at_level(logging.WARNING, logger="freesdn_agent.api.ws_client"):
+        assert await _dialled(monkeypatch, stored, server, [REFUSED, "worked"]) == [used, used]
+    assert (f"Using {used}" in caplog.text) is (used != stored), "the operator is not told"
+
+
 TUNNEL = "ws://localhost:8000/api/v1/agents/ws/a"
 REGISTERED = "wss://sdn.example.com/api/v1/agents/ws/a"
 
@@ -464,6 +488,143 @@ async def test_the_key_does_not_go_in_clear_beside_a_tunnel(monkeypatch, registe
     by_hand = config.daemon.websocket_set_by_hand
     dialled = await _dialled(monkeypatch, TUNNEL, server, ["worked", "worked"], by_hand=by_hand)
     assert dialled == [first] * 2
+
+
+@pytest.mark.parametrize("server", [" http://192.0.2.5", "ws://192.0.2.5", "//192.0.2.5"])
+async def test_an_odd_server_address_does_not_send_the_key_in_clear(monkeypatch, server):
+    """E1291. Old: only an address that began with http:// was seen as one in clear."""
+    daemon = _config(server_url=server, websocket_url=TUNNEL, registered_websocket_url="").daemon
+    by_hand = daemon.websocket_set_by_hand
+    ends = ["worked", "worked"]
+    dialled = await _dialled(monkeypatch, TUNNEL, daemon.server_url, ends, by_hand=by_hand)
+    assert dialled == [TUNNEL] * 2
+
+
+@pytest.mark.parametrize("server", [f" {SERVER}", SERVER.replace("https", "HTTPS")])
+def test_an_encrypted_server_address_is_known_in_any_spelling(server):
+    daemon = DaemonConfig.model_validate({"server_url": server, "websocket_url": TUNNEL})
+    assert (daemon.server_url, daemon.websocket_set_by_hand) == (SERVER, False)
+
+
+PLAIN = "ws://192.0.2.5/api/v1/agents/ws/a"
+
+
+@pytest.mark.parametrize(
+    ("by_hand", "ends", "dialled"),
+    [
+        (True, ["worked", REFUSED, "not approved", "worked"], [TUNNEL] * 4),
+        (False, [REFUSED, "worked", REFUSED, "worked"], [PLAIN] + [TUNNEL] * 3),
+        # Until then the other address stays: a server that does not know its own names
+        # localhost, and nothing or something else answers there (E1131).
+        (True, [REFUSED, "worked", "not approved", "worked"], [TUNNEL, PLAIN] * 2),
+    ],
+    ids=["tunnel first", "tunnel second", "never let in there"],
+)
+async def test_a_tunnel_that_let_the_agent_in_is_not_left(monkeypatch, by_hand, ends, dialled):
+    """E1289. Old: after one drop of the tunnel, or when the server did not let the agent in
+    through it, the agent went on at the http:// address it was registered at. Its key went
+    there in clear, and it stayed until that connection ended."""
+    server = "http://192.0.2.5"
+    assert await _dialled(monkeypatch, TUNNEL, server, list(ends), by_hand=by_hand) == dialled
+
+
+async def test_a_tunnel_that_let_the_agent_in_is_the_server(monkeypatch):
+    """E1289: its refusal is final then, or a deleted agent would ask for ever."""
+    ends = ["worked", AgentRejected("Invalid agent ID"), "worked"]
+    with pytest.raises(AgentRejected):
+        await _dialled(monkeypatch, TUNNEL, "http://192.0.2.5", ends, by_hand=True)
+    assert ends == ["worked"], "the key went on to another address"
+
+
+async def test_an_https_agent_keeps_both_addresses(monkeypatch):
+    ends = ["worked", REFUSED, "worked", "worked"]
+    dialled = await _dialled(monkeypatch, TUNNEL, SERVER, ends, by_hand=True)
+    assert dialled == [TUNNEL, TUNNEL, REGISTERED, TUNNEL]
+
+
+@pytest.mark.parametrize(
+    ("server", "let_in", "download", "asked"),
+    [
+        ("http://192.0.2.5", True, "/releases/1", ["TUNNEL/api/v1/agents", "TUNNEL"]),
+        (
+            "http://192.0.2.5",
+            True,
+            "https://192.0.2.5/releases/1",
+            ["TUNNEL/api/v1/agents", "https://192.0.2.5"],
+        ),
+        (
+            "http://192.0.2.5",
+            False,
+            "/releases/1",
+            ["http://192.0.2.5/api/v1/agents", "http://192.0.2.5"],
+        ),
+        (SERVER, True, "/releases/1", [f"{SERVER}/api/v1/agents", SERVER]),
+    ],
+    ids=["tunnel", "download elsewhere", "not let in", "https"],
+)
+async def test_the_update_check_goes_through_the_tunnel(
+    monkeypatch, server, let_in, download, asked
+):
+    """E1289. Old: the key went to the http:// address at every update check and with the
+    download, although the agent was connected through a tunnel."""
+    import json
+
+    import httpx
+    import websockets
+
+    import freesdn_agent.services.updater as updater_mod
+
+    requests = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        assert request.headers["X-Agent-Key"] == "k"
+        requests.append(str(request.url).partition("?")[0])
+        if request.url.path.startswith("/releases/"):
+            return httpx.Response(200, content=b"not what was offered")
+        offer = {"latest_version": "9.0.0", "download_url": download, "checksum_sha256": "ab" * 32}
+        return httpx.Response(200, json={"update_available": True, **offer})
+
+    async def backend(ws) -> None:
+        await ws.recv()
+        await ws.send(json.dumps({"type": "auth_success"}))
+        await ws.wait_closed()
+
+    client_class, transport = httpx.AsyncClient, httpx.MockTransport(answer)
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: client_class(**{**kw, "transport": transport})
+    )
+    monkeypatch.setattr(updater_mod, "_agent_key", lambda _agent_id: "k")
+    monkeypatch.setattr(AgentWSClient, "_load_agent_key", lambda _self: "k")
+    async with websockets.serve(backend, "127.0.0.1", 0) as tunnel:
+        address = f"127.0.0.1:{tunnel.sockets[0].getsockname()[1]}"
+        config = _config(
+            agent_id="a",
+            server_url=server,
+            websocket_url=f"ws://{address}/api/v1/agents/ws/a",
+            # The offer has no signature, and one that needs it is not downloaded (E1143).
+            auto_update_require_signature=False,
+        ).daemon
+        client = AgentWSClient(
+            "a", server, "site-abc", websocket_url=config.websocket_url, websocket_set_by_hand=True
+        )
+        updater = ActualUpdaterService(ws_client=client, config=config, agent_version="1.0.0")
+        running = asyncio.create_task(client.run()) if let_in else None
+        try:
+            async with asyncio.timeout(3):
+                while let_in and not client.connected:
+                    await asyncio.sleep(0.01)
+            assert await updater.check_and_apply() is False
+        finally:
+            if running is not None:
+                running.cancel()
+                await asyncio.gather(running, return_exceptions=True)
+            await client.close()
+    ends = ["/updates/check", "/releases/1"]
+    assert requests == [
+        base.replace("TUNNEL", f"http://{address}") + end
+        for base, end in zip(asked, ends, strict=True)
+    ]
+    assert "checksum_mismatch" in updater.refusal
 
 
 async def test_a_program_that_takes_the_key_and_says_nothing_is_left(monkeypatch):

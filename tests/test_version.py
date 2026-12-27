@@ -24,7 +24,7 @@ SERVER = AGENT.parent / "backend" / "app" / "services" / "remote_agent.py"
 def test_every_place_names_the_same_version():
     project = tomllib.loads((AGENT / "pyproject.toml").read_text(encoding="utf-8"))
     changes = (AGENT / "CHANGELOG.md").read_text(encoding="utf-8")
-    newest = re.search(r"^## \[(.+?)\]", changes, re.M)
+    newest = re.search(r"^## \[(\d.*?)\]", changes, re.M)  # Not the Unreleased draft
     assert newest is not None
     assert project["project"]["version"] == __version__ == newest[1]
 

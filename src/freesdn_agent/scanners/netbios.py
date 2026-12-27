@@ -77,6 +77,7 @@ class NetBIOSScanner(BaseScanner):
     """
 
     SCANNER_NAME = "netbios"
+    MOSTLY_WAITS = True
     DISPLAY_NAME = "NetBIOS/SMB Scanner"
     REQUIRES_ROOT = False
 

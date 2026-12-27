@@ -12,6 +12,7 @@ Commands:
 import argparse
 import asyncio
 import getpass
+import io
 import logging
 import os
 import platform
@@ -23,9 +24,21 @@ from freesdn_agent.core import agent_key as agent_key_store
 from freesdn_agent.core.config import Config, get_config
 from freesdn_agent.listeners import down_path, read_down
 from freesdn_agent.services.drops import dropped_path, read_dropped
-from freesdn_agent.utils.address_check import reachable_socket
+from freesdn_agent.utils.address_check import encrypted_socket, reachable_socket
 
 logger = logging.getLogger(__name__)
+
+
+def _no_character_stops_the_output() -> None:
+    """Write a character the output cannot hold as ``\\u2192`` instead of failing.
+
+    Windows gives a program whose output goes to a file (a service does that) an old code
+    page. One arrow in a line then ended a command, or put an error trace into the log
+    instead of the line.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="backslashreplace")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -141,6 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     ad.add_argument("--dry-run", action="store_true", help="Print payload + skip submit")
 
+    _no_character_stops_the_output()
     args = parser.parse_args(argv)
 
     if not args.command:
@@ -256,8 +270,8 @@ def _cmd_register(args: argparse.Namespace) -> int:
             print(f"using {ws_url} instead. Set PUBLIC_BASE_URL on the server.")
         # An https:// server's socket is wss://: a ws:// address in its answer (a proxy
         # that ends TLS reporting its own side) would send the agent key in clear.
-        if not plain_http and ws_url.lower().startswith("ws://"):
-            ws_url = "wss://" + ws_url[len("ws://") :]
+        answered, ws_url = ws_url, encrypted_socket(ws_url, server, registering=True)
+        if ws_url != answered:
             print("The server answered with a ws:// socket address; using wss:// instead.")
 
         # Save to config

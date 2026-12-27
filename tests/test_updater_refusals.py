@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import types
 
+import httpx
 import pytest
 
 from freesdn_agent.services import updater as updater_mod
@@ -353,6 +354,54 @@ async def test_a_build_that_failed_here_waits_a_day(monkeypatch):
     offered(b"another build")
     await svc.check_and_apply()
     assert len(downloads) == 3, "another build is not the one that failed"
+
+
+async def test_a_version_is_not_blamed_when_the_agent_is_stopped_during_its_trial(monkeypatch):
+    """Old: ``systemctl stop`` ended the trial too, and the server was told that the version
+    does not start on this machine."""
+    svc = _service(auto_update_require_signature=False)
+    digest = updater_mod.hashlib.sha256(b"build").hexdigest()
+    _mock_check(
+        monkeypatch,
+        {
+            "update_available": True,
+            "latest_version": "2.0.0",
+            "download_url": "/dl/a",
+            "checksum_sha256": digest,
+        },
+    )
+    monkeypatch.setattr(svc, "_download", _async_return(b"build"))
+    _forbid(monkeypatch, svc, "_report_update_status")
+
+    def stage(_data, _version):
+        svc.stop()
+        svc._not_staged = "it does not start on this machine: code -15: "
+        return False
+
+    monkeypatch.setattr(svc, "_stage_binary", stage)
+    assert await svc.check_and_apply() is False
+    assert svc.refusal == "v2.0.0: the agent was stopped while it tried it"
+    assert svc._failed_build == ""
+
+
+async def test_a_second_update_task_does_not_change_the_answer_of_the_first(monkeypatch):
+    """Old: the first one, which found nothing to install, failed with "an update is already
+    in progress"."""
+    svc = _service()
+    executor = TaskExecutor(
+        ws_client=None, scan_manager=None, daemon=types.SimpleNamespace(_updater=svc)
+    )
+    _mock_check(monkeypatch, {"update_available": False})
+    ask = httpx.AsyncClient.get
+    second = []
+
+    async def get(client, *a, **kw):
+        second.append(await executor._handle_update_agent({}, "second"))
+        return await ask(client, *a, **kw)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    assert await executor._handle_update_agent({}, "first") == {"update_applied": False}
+    assert second == [{"update_applied": False, "error": "an update is already in progress"}]
 
 
 async def test_no_update_available_does_nothing(monkeypatch):

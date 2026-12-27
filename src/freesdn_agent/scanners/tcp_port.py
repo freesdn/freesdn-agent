@@ -155,6 +155,7 @@ class TCPPortScanner(BaseScanner):
     """
 
     SCANNER_NAME = "tcp_port"
+    MOSTLY_WAITS = True
     DISPLAY_NAME = "TCP Port Scanner"
     REQUIRES_ROOT = False
 

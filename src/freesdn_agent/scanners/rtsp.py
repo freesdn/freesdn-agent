@@ -116,6 +116,7 @@ class RTSPScanner:
     name = "RTSP"
     protocol = "rtsp"
     SCANNER_NAME = "RTSPScanner"
+    MOSTLY_WAITS = True
     DISPLAY_NAME = "RTSP Streaming"
     REQUIRES_ROOT = False
 

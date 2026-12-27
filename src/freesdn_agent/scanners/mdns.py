@@ -16,6 +16,7 @@ local network. Common service types include:
 import logging
 import socket
 import struct
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
@@ -133,6 +134,9 @@ class MDNSScanner:
     name = "mDNS/Bonjour"
     protocol = "mdns"
     SCANNER_NAME = "MDNSScanner"
+    #: Hosts that one sender names, and all senders together, beside themselves.
+    MAX_HOSTS_OF_ONE_SENDER = 256
+    MAX_HOSTS_NAMED = 4096
 
     def __init__(self, timeout: float = 3.0, concurrency: int = 10):
         self.timeout = timeout
@@ -140,12 +144,26 @@ class MDNSScanner:
         self.discovered_services: list[MDNSService] = []
         self.discovered_ips: set[str] = set()
         self.is_cancelled = False
+        self._named_by: Counter[str] = Counter()
 
     def reset(self):
         """Reset scanner state."""
         self.is_cancelled = False
         self.discovered_services = []
         self.discovered_ips = set()
+        self._named_by = Counter()
+
+    def _may_name(self, sender: str, host: str) -> bool:
+        """Whether ``sender`` may name ``host``. The address of a host is what the answer
+        says, so that one device can name another (a sleep proxy, a reflector); one that made
+        up a new host in every answer filled the whole report (E1376), and under many
+        addresses of its own the memory too. Itself a device may always name."""
+        if host == sender:
+            return True
+        if self._named_by.total() >= self.MAX_HOSTS_NAMED:
+            return False
+        self._named_by[sender] += 1
+        return self._named_by[sender] <= self.MAX_HOSTS_OF_ONE_SENDER
 
     def cancel(self):
         """Cancel the scan."""
@@ -171,7 +189,7 @@ class MDNSScanner:
         Yields:
             ScanResult for each discovered device
         """
-        from freesdn_agent.scanners.base import DeviceType, ScanResult
+        from freesdn_agent.scanners.base import DeviceType, Heard, ScanResult
 
         self.reset()
         logger.info(f"Starting mDNS discovery (timeout={self.timeout}s)")
@@ -205,21 +223,30 @@ class MDNSScanner:
             # Collect responses
             import time
             end_time = time.time() + self.timeout
+            heard = Heard()
 
-            while time.time() < end_time and not self.is_cancelled:
+            while time.time() < end_time and not self.is_cancelled and not heard.enough:
                 try:
                     data, addr = sock.recvfrom(4096)
                     ip_address = addr[0]
+                    if not heard.reads(ip_address):
+                        continue
 
                     # Parse mDNS response
                     services = self._parse_response(data, ip_address)
 
                     for service in services:
-                        if service.ip_address not in self.discovered_ips:
+                        if service.ip_address not in self.discovered_ips and (
+                            self._may_name(ip_address, service.ip_address)
+                        ):
                             self.discovered_ips.add(service.ip_address)
                             device = self._service_to_device(service)
                             if device:
-                                logger.info(f"mDNS discovered: {service.ip_address} - {service.name}")
+                                logger.info(
+                                    "mDNS discovered: %s - %r",
+                                    service.ip_address,
+                                    service.name[:80],
+                                )
                                 # Yield as ScanResult
                                 yield ScanResult(
                                     ip_address=device.get("ip_address", service.ip_address),

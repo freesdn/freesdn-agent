@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from freesdn_agent.core.config import Config, get_config
-from freesdn_agent.scanners.base import BaseScanner, ScanProgress, ScanResult
+from freesdn_agent.scanners.base import BaseScanner, ScanProgress, ScanResult, set_up
 from freesdn_agent.services.found_hosts import FoundHosts
 from freesdn_agent.utils.netiface import interface_networks
 from freesdn_agent.utils.targets import ScanPlan
@@ -171,8 +171,7 @@ class AsyncScanManager:
 
             for scanner in scanners:
                 scanner_name = scanner.__class__.__name__
-                scanner.timeout = self.config.scan.timeout
-                scanner.concurrency = self.config.scan.concurrency
+                set_up(scanner, self.config.scan.timeout, self.config.scan.concurrency)
 
                 for interface, hosts in plan.for_scanner(scanner):
                     if self._cancelled or out_of_time:

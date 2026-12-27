@@ -11,7 +11,7 @@ from enum import Enum
 from PySide6.QtCore import QMutex, QMutexLocker, QObject, QThread, Signal, Slot
 
 from freesdn_agent.core.config import Config, get_config
-from freesdn_agent.scanners.base import BaseScanner, ScanProgress, ScanResult
+from freesdn_agent.scanners.base import BaseScanner, ScanProgress, ScanResult, set_up
 from freesdn_agent.services.found_hosts import FoundHosts
 from freesdn_agent.utils.netiface import interface_networks
 from freesdn_agent.utils.targets import ScanPlan
@@ -105,8 +105,7 @@ class ScanWorker(QObject):
 
                 try:
                     # Configure scanner
-                    scanner.timeout = self.config.scan.timeout
-                    scanner.concurrency = self.config.scan.concurrency
+                    set_up(scanner, self.config.scan.timeout, self.config.scan.concurrency)
 
                     # Run scan for each interface
                     self._scanner = scanner

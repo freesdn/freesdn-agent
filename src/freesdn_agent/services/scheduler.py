@@ -19,6 +19,7 @@ from typing import Any
 from uuid import uuid4
 
 from freesdn_agent.core.config import ScheduleEntry, _write_whole
+from freesdn_agent.scanners.base import report_devices
 from freesdn_agent.utils.aio import StoppableSleeper
 
 logger = logging.getLogger(__name__)
@@ -500,7 +501,7 @@ class SchedulerService:
                 }
 
                 if results:
-                    payload["devices"] = [r.to_dict() for r in results]
+                    payload["devices"] = report_devices(results)
 
                 await self._ws.send_report("scan_result", payload)
                 logger.info(
@@ -522,7 +523,7 @@ class SchedulerService:
                         "schedule_name": entry.name,
                         "scan_type": entry.scan_type,
                         "device_count": len(found),
-                        "devices": [r.to_dict() for r in found],
+                        "devices": report_devices(found),
                         "status": "failed",
                         "error": str(exc) or "Scheduled scan failed",
                         "duration_seconds": duration,

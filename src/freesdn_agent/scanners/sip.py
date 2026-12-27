@@ -118,6 +118,7 @@ class SIPScanner:
     name = "SIP/VoIP"
     protocol = "sip"
     SCANNER_NAME = "SIPScanner"
+    MOSTLY_WAITS = True
 
     def __init__(self, timeout: float = 2.0, concurrency: int = 50):
         self.timeout = timeout

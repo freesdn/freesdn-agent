@@ -102,6 +102,7 @@ class BannerScanner(BaseScanner):
     """
 
     SCANNER_NAME = "banner"
+    MOSTLY_WAITS = True
     DISPLAY_NAME = "SSH/Telnet Banner Scanner"
     REQUIRES_ROOT = False
 

@@ -267,6 +267,8 @@ def _setup_logging(config: Config) -> None:
                 config.daemon.log_file,
                 maxBytes=config.daemon.log_max_size_mb * 1024 * 1024,
                 backupCount=config.daemon.log_backup_count,
+                # In the system's own encoding, which may lack a character of the line.
+                errors="backslashreplace",
             )
         )
 

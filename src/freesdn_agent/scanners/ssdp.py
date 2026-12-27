@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
+from freesdn_agent.scanners.base import UNIFI_NAME
+
 logger = logging.getLogger(__name__)
 
 # SSDP multicast address and port
@@ -121,7 +123,7 @@ VENDOR_PATTERNS = {
     r"axis": "Axis",
     r"hikvision": "Hikvision",
     r"dahua": "Dahua",
-    r"ubiquiti|unifi": "Ubiquiti",
+    rf"ubiquiti|{UNIFI_NAME}": "Ubiquiti",
 }
 
 
@@ -184,7 +186,7 @@ class SSDPScanner:
         """
         import time
 
-        from freesdn_agent.scanners.base import DeviceType, ScanResult
+        from freesdn_agent.scanners.base import DeviceType, Heard, ScanResult
 
         self.reset()
         logger.info(f"Starting SSDP discovery (timeout={self.timeout}s)")
@@ -214,16 +216,23 @@ class SSDPScanner:
 
             # Collect responses
             end_time = time.time() + self.timeout
+            heard = Heard()
 
-            while time.time() < end_time and not self.is_cancelled:
+            while time.time() < end_time and not self.is_cancelled and not heard.enough:
                 try:
                     data, addr = sock.recvfrom(4096)
                     ip_address = addr[0]
+                    if not heard.reads(ip_address):
+                        continue
 
                     device = self._parse_response(data.decode('utf-8', errors='ignore'), ip_address)
                     if device and device.ip_address not in self.discovered_devices:
                         self.discovered_devices[device.ip_address] = device
-                        logger.info(f"SSDP discovered: {ip_address} - {device.server[:50] if device.server else 'Unknown'}")
+                        logger.info(
+                            "SSDP discovered: %s - %r",
+                            ip_address,
+                            (device.server or "Unknown")[:50],
+                        )
 
                         # Yield as ScanResult
                         dev_dict = self._device_to_dict(device)
