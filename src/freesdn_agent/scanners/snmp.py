@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import Any
 
 from freesdn_agent.scanners.base import (
+    UNIFI_NAME,
     BaseScanner,
     DeviceType,
     ScanProgress,
@@ -63,7 +64,7 @@ SNMP_SIGNATURES = [
     {"pattern": "brocade", "vendor": "Brocade", "type": DeviceType.SWITCH},
     {"pattern": "zyxel", "vendor": "ZyXEL", "type": DeviceType.SWITCH},
     {"pattern": "netgear.*switch", "vendor": "Netgear", "type": DeviceType.SWITCH},
-    {"pattern": "unifi.*switch", "vendor": "Ubiquiti", "type": DeviceType.SWITCH},
+    {"pattern": f"{UNIFI_NAME}.*switch", "vendor": "Ubiquiti", "type": DeviceType.SWITCH},
 
     # Routers
     {"pattern": "mikrotik", "vendor": "MikroTik", "type": DeviceType.ROUTER},
@@ -82,7 +83,11 @@ SNMP_SIGNATURES = [
     {"pattern": "watchguard", "vendor": "WatchGuard", "type": DeviceType.FIREWALL},
 
     # Access Points
-    {"pattern": "unifi.*ap|ubiquiti.*ap", "vendor": "Ubiquiti", "type": DeviceType.ACCESS_POINT},
+    {
+        "pattern": f"{UNIFI_NAME}.*ap|ubiquiti.*ap",
+        "vendor": "Ubiquiti",
+        "type": DeviceType.ACCESS_POINT,
+    },
     {"pattern": "ruckus", "vendor": "Ruckus", "type": DeviceType.ACCESS_POINT},
     {"pattern": "meraki.*mr", "vendor": "Cisco Meraki", "type": DeviceType.ACCESS_POINT},
     {"pattern": "aruba.*iap", "vendor": "Aruba", "type": DeviceType.ACCESS_POINT},
@@ -566,7 +571,9 @@ class SNMPScanner(BaseScanner):
         ):
             return None
 
-        text = value.prettyPrint().strip()
+        # Cut before it is searched: with 64 KB of one word the patterns for the vendors took
+        # the longer the more there was, and held up the whole agent (E1377).
+        text = value.prettyPrint().strip()[:1024]
         return text or None
 
     def _analyze_snmp_result(self, result: SNMPResult) -> dict:

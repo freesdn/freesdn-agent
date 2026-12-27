@@ -11,6 +11,7 @@ import socket
 import uuid
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
+from time import monotonic
 from urllib.parse import urlsplit
 
 from freesdn_agent.scanners.base import BaseScanner, DeviceType, ScanProgress, ScanResult
@@ -160,9 +161,11 @@ class ONVIFScanner(BaseScanner):
             logger.debug(f"Sent WS-Discovery probe to {MULTICAST_GROUP}:{MULTICAST_PORT}")
 
             # Collect responses
-            while True:
+            since, answers = monotonic(), 0
+            while self._listens(since, answers):
                 try:
                     data, addr = sock.recvfrom(65535)
+                    answers += 1
                     source_ip = addr[0]
 
                     # Parse response

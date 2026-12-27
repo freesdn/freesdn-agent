@@ -8,10 +8,15 @@ import logging
 import re
 import socket
 import ssl
+import zlib
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
+from threading import Timer
+from time import monotonic
+from typing import Any
 
 try:
     import httpx
@@ -20,6 +25,7 @@ except ImportError:
     HTTPX_AVAILABLE = False
 
 from freesdn_agent.scanners.base import (
+    UNIFI_NAME,
     BaseScanner,
     DeviceType,
     ScanProgress,
@@ -49,7 +55,7 @@ DEVICE_SIGNATURES = [
     {"pattern": r"dvr|digital\s*video\s*recorder", "vendor": None, "type": DeviceType.DVR},
 
     # Network devices
-    {"pattern": r"ubiquiti|unifi", "vendor": "Ubiquiti", "type": DeviceType.ACCESS_POINT},
+    {"pattern": rf"ubiquiti|{UNIFI_NAME}", "vendor": "Ubiquiti", "type": DeviceType.ACCESS_POINT},
     {"pattern": r"mikrotik|routeros", "vendor": "MikroTik", "type": DeviceType.ROUTER},
     {"pattern": r"cisco", "vendor": "Cisco", "type": DeviceType.SWITCH},
     {"pattern": r"juniper", "vendor": "Juniper", "type": DeviceType.SWITCH},
@@ -118,6 +124,50 @@ class HTTPScanResult:
         if (self.is_https and self.port == 443) or (not self.is_https and self.port == 80):
             return f"{protocol}://{self.ip_address}"
         return f"{protocol}://{self.ip_address}:{self.port}"
+
+
+class _CutOff:
+    """Ends a connection after a time, whatever the device sends. The timeouts of httpx
+    count from byte to byte, so a page sent a byte now and then never meets them."""
+
+    def __init__(self, seconds: float) -> None:
+        self._socket: socket.socket | None = None
+        self._over = False
+        self._timer = Timer(seconds, self._end)
+        self._timer.daemon = True
+
+    def __enter__(self) -> "_CutOff":
+        self._timer.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._timer.cancel()
+
+    def trace(self, event: str, info: dict[str, Any]) -> None:
+        """Told by httpx of every connection it opens."""
+        if event.endswith((".connect_tcp.complete", ".start_tls.complete")):
+            self._socket = info["return_value"].get_extra_info("socket")
+            if self._over:
+                self._end()
+
+    def _end(self) -> None:
+        self._over = True
+        if self._socket is not None:
+            with suppress(OSError):  # the device was faster
+                # Not close(): another connection may get the number of the socket while
+                # this one is still read from.
+                socket.socket.shutdown(self._socket, socket.SHUT_RDWR)
+
+
+def _unpacked(body: bytes, encoding: str, limit: int) -> bytes:
+    """``body`` as the page it is, no longer than ``limit``: a few bytes can unpack to
+    more than the memory holds."""
+    if encoding.strip().lower() not in ("gzip", "x-gzip", "deflate"):
+        return body
+    try:
+        return zlib.decompressobj(zlib.MAX_WBITS | 32).decompress(body, limit)
+    except zlib.error:
+        return b""
 
 
 class HTTPServiceScanner(BaseScanner):
@@ -308,6 +358,11 @@ class HTTPServiceScanner(BaseScanner):
     #: Redirects followed on the device's own address, at most.
     MAX_REDIRECTS = 5
 
+    #: Only the title and the beginning of a page are used, so a page without an end is
+    #: read this far and this long.
+    MAX_BODY = 512 * 1024
+    MAX_SECONDS = 20.0
+
     @staticmethod
     def _next_hop_on_the_device(response: "httpx.Response") -> "httpx.URL | None":
         """The URL a redirect points to, when it stays on the scanned device's own
@@ -329,14 +384,36 @@ class HTTPServiceScanner(BaseScanner):
         self, ip: str, port: int, is_https: bool, url: str, start_time: datetime
     ) -> HTTPScanResult | None:
         """Probe using httpx library."""
+        until = monotonic() + self.MAX_SECONDS
+        headers = {
+            "User-Agent": "FreeSDN-Agent/1.0 (Network Discovery)",
+            "Accept-Encoding": "gzip, deflate",
+        }
         try:
-            with httpx.Client(
-                timeout=self.timeout,
-                follow_redirects=False,
-                verify=self.verify_ssl,
-            ) as client:
-                headers = {"User-Agent": "FreeSDN-Agent/1.0 (Network Discovery)"}
-                response = client.get(url, headers=headers)
+            with (
+                _CutOff(self.MAX_SECONDS + self.timeout) as cut_off,
+                httpx.Client(
+                    timeout=self.timeout,
+                    follow_redirects=False,
+                    verify=self.verify_ssl,
+                ) as client,
+            ):
+
+                def ask(where: "str | httpx.URL") -> tuple["httpx.Response", str]:
+                    body = b""
+                    extensions = {"trace": cut_off.trace}
+                    with client.stream(
+                        "GET", where, headers=headers, extensions=extensions
+                    ) as answer:
+                        for part in answer.iter_raw():
+                            body += part
+                            if len(body) >= self.MAX_BODY or monotonic() >= until:
+                                break
+                    packed = answer.headers.get("content-encoding", "")
+                    page = _unpacked(body, packed, self.MAX_BODY)
+                    return answer, page.decode(answer.encoding or "utf-8", errors="replace")
+
+                response, page = ask(url)
                 # Redirects are followed here, one hop at a time, only on the device's
                 # own address; one that leaves it is the answer (S13-2).
                 hops = 0
@@ -345,7 +422,7 @@ class HTTPServiceScanner(BaseScanner):
                     if there is None or hops >= self.MAX_REDIRECTS:
                         break
                     hops += 1
-                    response = client.get(there, headers=headers)
+                    response, page = ask(there)
 
                 response_time = (datetime.now() - start_time).total_seconds() * 1000
 
@@ -360,13 +437,13 @@ class HTTPServiceScanner(BaseScanner):
                 )
 
                 # Extract title from content
-                if self.grab_content and response.text:
-                    title_match = re.search(r'<title[^>]*>([^<]+)</title>', response.text, re.I)
+                if self.grab_content and page:
+                    title_match = re.search(r'<title[^>]*>([^<]+)</title>', page, re.I)
                     if title_match:
                         result.title = title_match.group(1).strip()[:200]
 
                     # Store preview
-                    result.content_preview = response.text[:2000]
+                    result.content_preview = page[:2000]
 
                 return result
 
@@ -401,7 +478,8 @@ class HTTPServiceScanner(BaseScanner):
 
             # Receive response
             response = b""
-            while True:
+            until = monotonic() + self.MAX_SECONDS
+            while monotonic() < until:
                 chunk = sock.recv(4096)
                 if not chunk:
                     break

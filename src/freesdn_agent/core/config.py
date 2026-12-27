@@ -74,6 +74,8 @@ class FreeSDNConnection(BaseModel):
     url: str = ""
     site_id: str | None = None
     site_name: str | None = None
+    #: The http:// address for which somebody said yes to a sign-in in the clear.
+    in_the_clear_to: str = ""
     # Note: Tokens stored in system keyring, not config file
 
     @field_validator("url")
@@ -149,17 +151,20 @@ class DaemonConfig(BaseModel):
     @field_validator("server_url", "websocket_url", "registered_websocket_url")
     @classmethod
     def _no_credentials(cls, value: str) -> str:
-        return without_credentials(value)
+        # As it is compared everywhere: a space in front or "HTTPS" hid what it is.
+        scheme, separator, rest = value.strip().partition("://")
+        return without_credentials(scheme.lower() + separator + rest if separator else scheme)
 
     @property
     def websocket_set_by_hand(self) -> bool:
         """Whether ``websocket_url`` is known not to come from the server. Up to 1.0.5
         nothing was noted at the registration, so there it is not known: it counts as set by
-        hand where the agent was registered at http://. If it is a tunnel, the key would go
-        to that other address in clear (E1283)."""
+        hand unless the agent was registered at https://. If it is a tunnel, the key would go
+        to that other address in clear (E1283, E1291)."""
         registered = self.registered_websocket_url
         if not registered:
-            return bool(self.websocket_url) and self.server_url.lower().startswith("http://")
+            encrypted = self.server_url.strip().lower().startswith("https://")
+            return bool(self.websocket_url) and not encrypted
         return self.websocket_url != registered
 
 

@@ -36,7 +36,7 @@ from websockets.exceptions import (
 from freesdn_agent.core.exceptions import AgentRejected
 from freesdn_agent.services.drops import DropCounter
 from freesdn_agent.services.rollback import note_signed_in
-from freesdn_agent.utils.address_check import reachable_socket
+from freesdn_agent.utils.address_check import encrypted_socket, reachable_socket
 
 
 class _SameOriginConnect(websockets.connect):
@@ -639,10 +639,22 @@ class AgentWSClient:
         #: the agent's key, so it comes first only when it is known to be set by hand (E1262).
         self._local = ""
         self._local_first = websocket_set_by_hand
+        #: ``_local`` once the server has let the agent in there, while the address it was
+        #: registered at is a plain ``ws://`` one: the only address from then on (E1289).
+        self._tunnel = ""
         if websocket_url:
             self.ws_url = reachable_socket(websocket_url, server_url)
             if self.ws_url != websocket_url:
                 self._local = websocket_url
+            else:
+                self.ws_url = encrypted_socket(websocket_url, server_url)
+                if self.ws_url != websocket_url:
+                    logger.warning(
+                        "The agent's key would go in clear to %s, the websocket_url in its "
+                        "config, but it was registered at https://. Using %s",
+                        websocket_url,
+                        self.ws_url,
+                    )
         else:
             ws_scheme = "wss" if server_url.startswith("https") else "ws"
             host = server_url.replace("https://", "").replace("http://", "").rstrip("/")
@@ -677,6 +689,13 @@ class AgentWSClient:
     @property
     def connected(self) -> bool:
         return self._connected
+
+    @property
+    def tunnel(self) -> str:
+        """The address of this machine where the server has let the agent in, else ""."""
+        if self._connected and self.ws_url == self._local:
+            return self._local
+        return self._tunnel
 
     # -----------------------------------------------------------------
     # Credential loading
@@ -835,7 +854,9 @@ class AgentWSClient:
     async def _connect(self) -> None:
         """One connection, where the agent was registered. When the config names an address
         of this machine as well, each of the two gets a try: that one first if it was set by
-        hand, else only while the agent has not got in where it was registered."""
+        hand, else only while the agent has not got in where it was registered. Once it has
+        got in there, a plain ``ws://`` address is not tried any more: the agent's key went
+        over the network in clear after every drop of a tunnel (E1289)."""
         if not self._local:
             await self._connect_and_run()
             return
@@ -874,6 +895,16 @@ class AgentWSClient:
                 # Final only from the server the agent was registered at.
                 raise ConnectionRefusedError(f"{second} refused the agent: {exc}") from exc
         finally:
+            if self._running and self.tunnel and registered.startswith("ws://"):
+                logger.warning(
+                    "From now on the agent connects at %s only: at %s its key would go over "
+                    "the network in clear. If the first one is gone for good, correct "
+                    "websocket_url in the agent's config and restart the agent",
+                    local,
+                    registered,
+                )
+                self._tunnel = registered = local
+                self._local = ""
             self.ws_url = registered
 
     async def _connect_and_run(self) -> None:

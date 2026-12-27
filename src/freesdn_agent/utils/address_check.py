@@ -77,6 +77,15 @@ def _this_machine(host: str | None) -> bool:
     return ip is not None and (ip.is_loopback or ip.is_unspecified)
 
 
+def in_the_clear(url: str) -> bool:
+    """Whether what goes to ``url`` can be read on the way there."""
+    try:
+        parts = urlsplit(url if "://" in url else f"http://{url}")
+        return parts.scheme.lower() != "https" and not _this_machine(parts.hostname)
+    except ValueError:
+        return True
+
+
 def reachable_socket(websocket_url: str, server_url: str) -> str:
     """The socket address the server gave, at the host this agent registered at when
     the server named the agent's own machine.
@@ -96,6 +105,30 @@ def reachable_socket(websocket_url: str, server_url: str) -> str:
     scheme = "wss" if server.scheme == "https" else "ws"
     path = server.path.rstrip("/") + named.path
     return urlunsplit((scheme, server.netloc, path, named.query, ""))
+
+
+def encrypted_socket(websocket_url: str, server_url: str, *, registering: bool = False) -> str:
+    """The socket address as ``wss://`` for an agent that was registered at https://, unless
+    it is on the agent's own machine: that works as it is, and the key does not leave it. A
+    registration (``registering``) on the server's own machine uses the server's address.
+
+    The agent's key is the first message there, and the config of an agent registered up to
+    1.0.4 may name a ``ws://`` address (E1284). The port of such an address may have no TLS.
+    The one the agent was registered at has it, so that is used when both name one host.
+    """
+    try:
+        named, server = urlsplit(websocket_url), urlsplit(server_url)
+    except ValueError:
+        return websocket_url
+    if named.scheme != "ws" or server.scheme != "https":
+        return websocket_url
+    same_host = named.hostname == server.hostname
+    if _this_machine(named.hostname):
+        same_host = registering and _this_machine(server.hostname)
+        if not same_host:
+            return websocket_url
+    netloc = server.netloc if same_host else named.netloc
+    return urlunsplit(named._replace(scheme="wss", netloc=netloc))
 
 
 def _link_local_v6(address: str) -> bool:

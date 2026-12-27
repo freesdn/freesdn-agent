@@ -5,6 +5,58 @@ All notable changes to the FreeSDN Agent are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [1.0.7] - 2026-12-27
+
+One device on the network can no longer spoil a scan, and the agent's key keeps to the
+encrypted way. It works with an older server, and a new server works with older agents.
+
+### Security
+
+- **A tunnel that works keeps the agent's key off the network.** An agent registered at
+  an `http://` address, with a tunnel in its `websocket_url`, went on at the `http://`
+  address after one drop of the tunnel, and its update check always went there. Once the
+  server has let the agent in through the tunnel, it now uses only the tunnel until it is
+  restarted, for updates too. Before that it still tries the `http://` address when the
+  tunnel does not answer, or the server does not let it in there.
+- **An agent registered at an `https://` address connects with `wss://`.** One that was
+  registered with 1.0.4 or earlier could have a `ws://` address in its config, from a
+  server that does not know of the TLS in front of it, and sent its key there in clear.
+  That address is now used with `wss://`, and the log says so. If it names the host the
+  agent was registered at, the port of the registration is used, also when registering.
+  An address of the agent's own machine stays as it is. If it names another host that has
+  no TLS at that port, set the server's `PUBLIC_BASE_URL` to its `https://` address and
+  register the agent again.
+- **The desktop app asks before it signs in over `http://`,** as the command line does.
+  It asks once for each address; until then it does not connect by itself there.
+- **No device can hold a scan any more.** A web page without an end is read for 20 seconds
+  and 512 KB at most, and the camera searches end although somebody keeps answering.
+- **No device can push the others out of a scan's result.** One that answered an mDNS
+  question with thousands of made-up hosts made the report larger than the server takes,
+  and everything the scan had found was lost. The hosts that other scanners found are now
+  sent first, one device can name 256 hosts at most, and what does not fit is left out.
+- **What a device calls itself starts no line of its own in the log,** and a long SNMP
+  description is cut before it is searched.
+- **The name of a device is shown as text** in the tooltip of the inventory, also when it
+  looks like HTML.
+- **The address in the install commands belongs to nobody.** They named a domain that
+  somebody could have registered. They now say `freesdn.example.com`.
+
+### Fixed
+
+- **A stop during an update no longer blames the new version.** `systemctl stop` also
+  ends the trial of a new version, and the server was told that it does not start on this
+  machine. The next start of the agent now tries it again.
+- **A second update keeps the only good program.** After an update that could not be taken
+  back, the backup of the next one replaced the last program that worked.
+- **"Unified" is not UniFi.** A web page with that word, FreeSDN's own among them, was
+  listed as a device by Ubiquiti. A page that only says Ubiquiti keeps its maker and is no
+  longer taken for a UniFi controller.
+- **A character that the output cannot hold no longer costs the log line.** With its output
+  in a file, as a Windows service has it, the agent wrote an error instead of the line, and
+  a command could end there. Such a character is now written as its number.
+
 ## [1.0.6] - 2026-12-24
 
 An agent that stays online and says when something is wrong. It works with an older

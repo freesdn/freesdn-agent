@@ -45,6 +45,7 @@ from freesdn_agent.services.rollback import (
     note_refusal_reported,
     refusal_was_reported,
     refused_update_path,
+    runs_from_backup,
     write_rollback_marker,
 )
 from freesdn_agent.utils.aio import StoppableSleeper
@@ -410,13 +411,25 @@ class UpdaterService:
         self.refusal = reason
         return False
 
+    def _server_address(self) -> str:
+        """Where the server is asked for an update: where the agent was registered. At an
+        http:// address the agent's key went over the network in clear at every check, also
+        beside a tunnel, so a tunnel that has let the agent in comes first there (E1289)."""
+        registered = self._config.server_url.rstrip("/")
+        if self._ws is None or not registered.lower().startswith("http://"):
+            return registered
+        tunnel = self._ws.tunnel
+        if not tunnel:
+            return registered
+        return f"http{tunnel[2:]}".removesuffix(f"/api/v1/agents/ws/{self._config.agent_id}")
+
     async def _do_check_and_apply(self) -> bool:
         """Inner update logic (runs under lock)."""
         import httpx
 
         self.refusal = ""
 
-        server_url = self._config.server_url.rstrip("/")
+        server_url = self._server_address()
         platform = _detect_platform()
         channel = self._config.auto_update_channel
 
@@ -463,7 +476,8 @@ class UpdaterService:
                 self._agent_version,
                 data.get("latest_version", "?"),
             )
-            return False
+            # Not the reason of a second check, which was refused while this one ran.
+            return self._refuse("")
 
         new_version = data.get("latest_version")
         download_url = data.get("download_url")
@@ -504,8 +518,11 @@ class UpdaterService:
                 f"starts again; it failed with: {self._not_staged}"
             )
 
-        # Validate download URL: HTTPS only, must match server hostname
-        resolved_url = self._validate_download_url(server_url, download_url)
+        # Validate download URL: HTTPS only, must match the hostname of the server, which
+        # is not that of a tunnel
+        resolved_url = self._validate_download_url(
+            server_url if download_url.startswith("/") else self._config.server_url, download_url
+        )
         if resolved_url is None:
             return self._refuse("the download address was refused")
 
@@ -599,6 +616,10 @@ class UpdaterService:
 
         # Stage and restart
         success = await self._stage(binary_data, new_version)
+        if not success and self._sleeper.stopping:
+            # systemd ends the trial together with the agent. That says nothing about the
+            # version, and the next start of the agent tries it again (E1263).
+            return self._refuse(f"v{new_version}: the agent was stopped while it tried it")
         if not success:
             self._failed_build, self._failed_at = expected_sha, time.monotonic()
             await self._report_update_status(new_version, False, self._not_staged)
@@ -803,7 +824,12 @@ class UpdaterService:
                 # program at the agent's path, and a crash just then left it so.
                 backup = target.with_suffix(target.suffix + ".bak")
                 moved_aside = False
-                if target.exists():
+                if runs_from_backup(backup):
+                    # The program in place is not the running one. A backup of it took the
+                    # name of the only good program there was (E1285).
+                    backup_hash = _sha256_file(backup)
+                    logger.info("The current binary is still kept as %s", backup)
+                elif target.exists():
                     if sys.platform == "win32":
                         os.replace(str(target), str(backup))
                         moved_aside = True

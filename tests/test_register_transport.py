@@ -137,6 +137,27 @@ def test_an_https_server_s_ws_socket_becomes_wss(registration: dict[str, Any]) -
     )
 
 
+@pytest.mark.parametrize(
+    ("answered", "server", "used"),
+    [
+        ("ws://sdn.example.com:8080/w/a", "https://sdn.example.com", "wss://sdn.example.com/w/a"),
+        ("ws://sdn.example.com/w/a", "https://sdn.example.com:81", "wss://sdn.example.com:81/w/a"),
+        ("ws://192.0.2.7:8080/w/a", "https://sdn.example.com", "wss://192.0.2.7:8080/w/a"),
+        ("ws://localhost/w/a", "https://127.0.0.1", "wss://127.0.0.1/w/a"),
+    ],
+    ids=["port without TLS", "port with TLS", "another host", "the server's own machine"],
+)
+def test_the_wss_socket_is_at_the_port_that_has_tls(
+    registration: dict[str, Any], capsys, answered: str, server: str, used: str
+) -> None:
+    """E1284. Old: the port of the ws:// address was kept, where there may be no TLS, and the
+    agent never connected."""
+    registration["answer"]["websocket_url"] = answered
+    assert _register(server) == 0
+    assert registration["config"].daemon.websocket_url == used
+    assert "using wss:// instead" in capsys.readouterr().out
+
+
 def test_a_server_that_names_localhost_is_reached_where_it_was_registered(
     registration: dict[str, Any], capsys
 ) -> None:

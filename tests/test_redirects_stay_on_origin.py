@@ -156,8 +156,9 @@ def _device(monkeypatch, where: dict[str, str]) -> list[str]:
         asked.append(str(request.url))
         location = where.get(request.url.path) if request.url.host == "192.0.2.5" else None
         if location is not None:
-            return httpx.Response(302, headers={"location": location})
-        return httpx.Response(200, text="<title>secret page</title>")
+            return httpx.Response(302, headers={"location": location}, stream=httpx.ByteStream(b""))
+        page = httpx.ByteStream(b"<title>secret page</title>")
+        return httpx.Response(200, stream=page)
 
     transport = httpx.MockTransport(handle)
     real = http_service.httpx.Client

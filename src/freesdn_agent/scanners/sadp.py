@@ -12,6 +12,7 @@ import struct
 import uuid
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
+from time import monotonic
 from xml.etree import ElementTree as ET
 
 from freesdn_agent.scanners.base import BaseScanner, DeviceType, ScanProgress, ScanResult
@@ -151,9 +152,11 @@ class SADPScanner(BaseScanner):
             logger.debug(f"Sent SADP inquiry to {SADP_MULTICAST_GROUP}:{SADP_PORT}")
 
             # Collect responses
-            while True:
+            since, answers = monotonic(), 0
+            while self._listens(since, answers):
                 try:
                     data, addr = sock.recvfrom(65535)
+                    answers += 1
                     source_ip = addr[0]
 
                     # Parse response

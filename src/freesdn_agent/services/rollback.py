@@ -154,6 +154,18 @@ def _add_to_note(
         logger.warning("Could not add %r to %s", key, path, exc_info=True)
 
 
+def runs_from_backup(backup: Path) -> bool:
+    """Whether ``backup`` is the running version, and a build that never started has its
+    place: an update was put there and waits for a restart, or could not be taken back."""
+    try:
+        marker = json.loads(_marker_path().read_text(encoding="utf-8"))
+        return not marker.get("first_boot_at") and (
+            _sha256_file(backup) == marker["previous_binary_hash"]
+        )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def write_rollback_marker(prev_version: str, prev_hash: str) -> None:
     """
     Write a rollback marker after staging a new binary.

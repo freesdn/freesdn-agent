@@ -85,7 +85,7 @@ def test_the_downloads_page_gives_a_command_the_agent_takes(monkeypatch, platfor
     lines = _downloads_page()[platform]
     (command,) = [c for line in lines for c in _commands(line)]
     args = _taken(monkeypatch, command)
-    assert args.server == "https://your-freesdn.com"
+    assert args.server == "https://freesdn.example.com"
     assert args.site_id == "<SITE-UUID>"
     if platform == "linux":
         assert command[: command.index("register")] == AS_THE_SERVICE

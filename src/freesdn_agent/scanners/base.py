@@ -5,6 +5,7 @@ Defines the common interface for all network scanners.
 """
 
 import itertools
+import json
 import logging
 import re
 from abc import ABC, abstractmethod
@@ -13,9 +14,14 @@ from concurrent.futures import FIRST_COMPLETED, Executor, Future, wait
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+from time import monotonic
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+#: UniFi by name, not "unified" or "unification": FreeSDN's own page has that word.
+UNIFI_NAME = r"unifi(?!e|é|ca(?:[cdrtz]|\b)|zier)"
 
 
 class DeviceType(str, Enum):
@@ -134,6 +140,45 @@ class ScanResult:
         })
 
 
+#: What one report holds. The server drops a message over 16 MiB without reading it, with
+#: every host in it, and keeps 5000 hosts of a scan.
+MAX_REPORT_CHARS = 12 * 1024 * 1024
+MAX_REPORT_HOSTS = 5000
+#: Past this, a host is sent without the texts that the server does not keep.
+_MAX_HOST_CHARS = 8 * 1024
+#: One datagram names a host for these, and as many as its sender likes.
+_BY_THEIR_WORD = frozenset({"mdns", "ssdp"})
+
+
+def report_devices(results: Iterable["ScanResult"]) -> list[dict]:
+    """The hosts of a scan as they are sent to the server, all of them if they fit.
+
+    One device could answer an mDNS question with thousands of hosts and long texts, and the
+    server then dropped the whole report: also what the other scanners had found (E1376).
+    Hosts that only named themselves come last, and what is too much is left out.
+    """
+    found = list(results)
+    found.sort(key=lambda result: set(result.discovered_via) <= _BY_THEIR_WORD)
+    devices: list[dict] = []
+    used = 0
+    for result in found[:MAX_REPORT_HOSTS]:
+        device = result.to_dict()
+        size = len(json.dumps(device, default=str))
+        if size > _MAX_HOST_CHARS:
+            kept = {k: device["extra"][k] for k in ("open_ports",) if k in device["extra"]}
+            device |= {"extra": kept, "ssdp_info": None, "services": {}, "mdns_services": []}
+            size = len(json.dumps(device, default=str))
+        if used + size > MAX_REPORT_CHARS:
+            break
+        used += size
+        devices.append(device)
+    if len(devices) < len(found):
+        logger.warning(
+            "The scan found %d hosts; %d of them fit in one report", len(found), len(devices)
+        )
+    return devices
+
+
 @dataclass
 class ScanProgress:
     """Progress information for a scan."""
@@ -185,6 +230,8 @@ class BaseScanner(ABC):
     #: Whether it sends from the interface it is given. One that lets the system route
     #: scans a host once, however many interfaces the scan names.
     USES_INTERFACE: bool = False
+    #: Answers read to one question asked of the whole network.
+    MAX_ANSWERS = 5000
 
     def __init__(
         self,
@@ -235,3 +282,12 @@ class BaseScanner(ABC):
     def is_cancelled(self) -> bool:
         """Check if scan was cancelled."""
         return self._cancelled
+
+    def _listens(self, since: float, answers: int) -> bool:
+        """Whether to wait for another answer to a question asked of the whole network.
+        A silence ends that; one device that answers without a pause never lets it come."""
+        return (
+            not self._cancelled
+            and answers < self.MAX_ANSWERS
+            and monotonic() - since < 5 * self.timeout
+        )

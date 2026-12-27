@@ -16,6 +16,7 @@ local network. Common service types include:
 import logging
 import socket
 import struct
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
@@ -133,6 +134,9 @@ class MDNSScanner:
     name = "mDNS/Bonjour"
     protocol = "mdns"
     SCANNER_NAME = "MDNSScanner"
+    #: Answers read in one scan, and hosts that one sender names.
+    MAX_ANSWERS = 5000
+    MAX_HOSTS_OF_ONE_SENDER = 256
 
     def __init__(self, timeout: float = 3.0, concurrency: int = 10):
         self.timeout = timeout
@@ -140,12 +144,21 @@ class MDNSScanner:
         self.discovered_services: list[MDNSService] = []
         self.discovered_ips: set[str] = set()
         self.is_cancelled = False
+        self._named_by: Counter[str] = Counter()
 
     def reset(self):
         """Reset scanner state."""
         self.is_cancelled = False
         self.discovered_services = []
         self.discovered_ips = set()
+        self._named_by = Counter()
+
+    def _may_name(self, sender: str) -> bool:
+        """Whether ``sender`` may name one more host. The address of a host is what the
+        answer says, so that one device can name another (a sleep proxy, a reflector); one
+        that made up a new host in every answer filled the whole report (E1376)."""
+        self._named_by[sender] += 1
+        return self._named_by[sender] <= self.MAX_HOSTS_OF_ONE_SENDER
 
     def cancel(self):
         """Cancel the scan."""
@@ -205,21 +218,31 @@ class MDNSScanner:
             # Collect responses
             import time
             end_time = time.time() + self.timeout
+            answers = 0
 
-            while time.time() < end_time and not self.is_cancelled:
+            while (
+                time.time() < end_time and not self.is_cancelled and answers < self.MAX_ANSWERS
+            ):
                 try:
                     data, addr = sock.recvfrom(4096)
+                    answers += 1
                     ip_address = addr[0]
 
                     # Parse mDNS response
                     services = self._parse_response(data, ip_address)
 
                     for service in services:
-                        if service.ip_address not in self.discovered_ips:
+                        if service.ip_address not in self.discovered_ips and (
+                            self._may_name(ip_address)
+                        ):
                             self.discovered_ips.add(service.ip_address)
                             device = self._service_to_device(service)
                             if device:
-                                logger.info(f"mDNS discovered: {service.ip_address} - {service.name}")
+                                logger.info(
+                                    "mDNS discovered: %s - %r",
+                                    service.ip_address,
+                                    service.name[:80],
+                                )
                                 # Yield as ScanResult
                                 yield ScanResult(
                                     ip_address=device.get("ip_address", service.ip_address),

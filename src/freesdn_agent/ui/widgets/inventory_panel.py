@@ -22,6 +22,7 @@ The row source determines what actions are available:
 
 import logging
 from datetime import datetime
+from html import escape
 
 from PySide6.QtCore import (
     QAbstractTableModel,
@@ -125,7 +126,9 @@ class InventoryModel(QAbstractTableModel):
                 return row.last_seen
 
         if role == Qt.ToolTipRole and row.status == "Known" and row.known_detail:
-            return f"FreeSDN already knows this host: {row.known_detail}"
+            # A tooltip that looks like HTML is shown as such, and the name in it comes
+            # from the network.
+            return f"<qt>FreeSDN already knows this host: {escape(row.known_detail)}</qt>"
 
         if role == Qt.ForegroundRole and col == self.COL_STATUS:
             colour = {

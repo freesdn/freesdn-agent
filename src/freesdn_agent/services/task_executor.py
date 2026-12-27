@@ -11,6 +11,7 @@ from typing import Any
 
 import aiohttp
 
+from freesdn_agent.scanners.base import report_devices
 from freesdn_agent.services.async_scan_manager import (
     STOP_WAIT,
     AsyncScanManager,
@@ -176,7 +177,7 @@ class TaskExecutor:
             failure, results = exc, exc.results
 
         # Send scan_result report with all devices
-        devices = [r.to_dict() for r in results]
+        devices = report_devices(results)
         report: dict[str, Any] = {"devices": devices, "total": len(devices)}
         if failure:
             report |= {"status": "failed", "error": str(failure)}
@@ -208,7 +209,7 @@ class TaskExecutor:
             logger.warning("Fingerprint of %s is incomplete: %s", ip, exc)
             results = exc.results
         return {
-            "devices": [r.to_dict() for r in results],
+            "devices": report_devices(results),
             "total": len(results),
         }
 
@@ -286,7 +287,7 @@ class TaskExecutor:
         )
         results = await self._scan_manager.run_scan(job)
         return {
-            "devices": [r.to_dict() for r in results],
+            "devices": report_devices(results),
             "total": len(results),
         }
 

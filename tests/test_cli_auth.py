@@ -240,7 +240,7 @@ def test_every_authenticated_command_goes_through_it(command: str):
 # ``if args.site_id``. ``AgentRegisterRequest`` declares ``site_id: UUID`` with
 # no default, so that branch could never be accepted by any backend version --
 # and the .deb/.pkg postinst printed, as step 1 of a fresh install,
-# ``freesdn-agent register --server https://your-freesdn.com`` with no
+# ``freesdn-agent register --server https://freesdn.example.com`` with no
 # ``--site-id`` at all. The very first command an operator ran returned
 # 422 with a raw Pydantic error body.
 
